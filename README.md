@@ -1,0 +1,266 @@
+# Unified Research Harness
+
+A reproducible harness for building, evaluating, and exporting tool-using deep-research agents. Production rollouts and benchmark evaluation share the same ReAct loop, prompt, tool registry, retry policy, context policy, and event schema.
+
+The runtime retains the core behavior of [`InternScience/ResearchHarness@72e8a447`](https://github.com/InternScience/ResearchHarness/commit/72e8a44737aadabc8c3f9e5c7ea76883b9c7032f) while adding provider adapters, benchmark loaders, crash-safe batch execution, canonical event logs, and SFT exporters.
+
+## Why use it?
+
+- One agent loop for production and evaluation, preventing benchmark-only behavior.
+- Native structured function calling; XML or text tool-call fallbacks are rejected.
+- Search, webpage reading, and Python execution through configurable tools.
+- OpenAI-compatible Chat Completions and OpenAI Responses API support.
+- Plaintext `reasoning_content` preservation for compatible providers.
+- Stateless replay of encrypted GPT reasoning items through the Responses API.
+- Per-call and episode-total `reasoning_tokens` accounting.
+- Append-only JSONL events containing exact requests, raw responses, tool calls, retries, usage, and context revisions.
+- BrowseComp, DeepSearchQA, and WideSearch adapters.
+- Step-level and episode-level SFT export with trajectory validation.
+- Parallel workers, deterministic sharding, multiple rollouts, and SQLite-backed resume.
+
+## Requirements
+
+- Python 3.10 or newer
+- An OpenAI-compatible model endpoint or an OpenAI Responses API key
+- A [Serper](https://serper.dev/) key for web search
+- A [Jina AI](https://jina.ai/reader/) key for webpage reading
+- Optional: an Alibaba Cloud Agent Sandbox key for remote Python execution
+
+## Quick start
+
+```bash
+git clone https://github.com/Bool1020/unified-research-harness.git
+cd unified-research-harness
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev,sandbox]'
+
+cp .env.example .env
+```
+
+Fill the required values in `.env`:
+
+```dotenv
+NEW_API_KEY=your_model_gateway_key
+SERPER_API_KEY=your_serper_key
+JINA_API_KEY=your_jina_key
+E2B_API_KEY=your_alibaba_agent_sandbox_key
+```
+
+`.env` is ignored by Git. Never put a real key in a YAML file, event log, issue, or commit.
+
+Run the test suite:
+
+```bash
+pytest
+```
+
+## Configure the model
+
+Runtime settings live in `configs/runtime.yaml`:
+
+```yaml
+runtime:
+  model: GLM-5.3-Flash
+  endpoint: https://your-openai-compatible-endpoint.example/v1
+  api_key_env: NEW_API_KEY
+  api_protocol: chat_completions
+  system_prompt_file: ../prompts/base_deep_search.md
+  tool_registry_version: v3
+```
+
+Important fields:
+
+| Field | Meaning |
+|---|---|
+| `model` | Model identifier sent to the provider. |
+| `endpoint` | API root such as `https://host/v1`; the adapter adds `/chat/completions` or `/responses`. |
+| `api_key_env` | Name of the environment variable containing the model key. |
+| `api_protocol` | `chat_completions` for compatible gateways, or `responses` for OpenAI Responses. |
+| `system_prompt_file` | Versioned system prompt loaded at startup. |
+| `max_turns` / `max_tool_calls` | Per-episode safety budgets. |
+| `extra_body` | Provider-specific request fields. |
+
+For GPT reasoning models, copy `configs/runtime.gpt.example.yaml` and set `OPENAI_API_KEY` in `.env`. The example uses:
+
+```yaml
+api_protocol: responses
+extra_body:
+  reasoning:
+    effort: medium
+    summary: auto
+    context: all_turns
+  store: false
+  include:
+    - reasoning.encrypted_content
+```
+
+The Responses adapter preserves every replayable output item, including encrypted reasoning, messages, and function calls. Each `llm_call` event records the canonical harness request and the exact `provider_request` sent over the wire.
+
+## Configure the tools
+
+Tool settings live in `configs/tools.yaml`:
+
+| Tool | Default provider | Credential | Purpose |
+|---|---|---|---|
+| `search` | Serper | `SERPER_API_KEY` | Discover candidate sources. |
+| `visit` | Jina Reader | `JINA_API_KEY` | Fetch readable webpage content. |
+| `python` | Alibaba Agent Sandbox | `E2B_API_KEY` | Run calculations and data processing remotely. |
+
+The tool registry version must match `runtime.tool_registry_version`. Bump both whenever tool schemas or behavior change so the runtime configuration hash also changes.
+
+For trusted local development, Python can run without a cloud sandbox:
+
+```yaml
+python:
+  provider: local
+```
+
+Local mode uses `python -I`, but it is not an operating-system security sandbox. Do not use it for untrusted generated code. The Alibaba provider destroys each sandbox after the tool call in a `finally` block to avoid idle billing.
+
+## Run a small BrowseComp smoke test
+
+Download and decrypt a two-question local subset:
+
+```bash
+python scripts/prepare_browsecomp_smoke.py --limit 2
+```
+
+Run it through the same runtime used for production:
+
+```bash
+python scripts/evaluate.py browsecomp benchmarks/browsecomp_smoke.jsonl \
+  --config configs/runtime.smoke.yaml \
+  --tools-config configs/tools.yaml \
+  --events runs/smoke-events.jsonl \
+  --output runs/smoke-report.json
+```
+
+Smoke datasets and run outputs are ignored by Git.
+
+## Evaluate a benchmark
+
+```bash
+python scripts/evaluate.py BENCHMARK DATASET.jsonl \
+  --config configs/runtime.yaml \
+  --tools-config configs/tools.yaml \
+  --events runs/evaluation-events.jsonl \
+  --output runs/evaluation-report.json
+```
+
+`BENCHMARK` is one of `browsecomp`, `deepsearchqa`, or `widesearch`.
+
+Accepted JSONL fields:
+
+| Adapter | Question fields | Answer fields |
+|---|---|---|
+| BrowseComp | `problem`, `question`, or `query` | `answer`, `reference`, or `gold` |
+| DeepSearchQA | `question`, `query`, or `prompt` | `answer`, `answers`, `reference`, or `gold` |
+| WideSearch | `query`, `question`, or `prompt` | `answer`, `answers`, `reference`, or `gold` |
+
+Every row may also contain `id` or `sample_id`. BrowseComp applies its required answer template automatically; the other adapters pass the research question through unchanged.
+
+To guarantee evaluation/production parity, pass the production configuration hash:
+
+```bash
+python scripts/evaluate.py browsecomp data.jsonl \
+  --production-config-hash YOUR_PRODUCTION_CONFIG_HASH
+```
+
+The command fails if prompts, tools, sampling, budgets, endpoint settings, or context policy differ.
+
+## Produce research trajectories
+
+Production input is JSONL with `id`, `query` (or `question`), and optional `metadata`:
+
+```json
+{"id":"research-001","query":"What changed in the latest release?","metadata":{"source":"demo"}}
+```
+
+Run one or more rollouts:
+
+```bash
+python scripts/produce.py queries.jsonl \
+  --config configs/runtime.yaml \
+  --tools-config configs/tools.yaml \
+  --events runs/events.jsonl \
+  --manifest runs/manifest.sqlite3 \
+  --workers 4 \
+  --rollouts 2
+```
+
+The SQLite manifest provides atomic claims and resume after interruption. For distributed preprocessing, use `--shard-index` and `--shard-count`; samples are assigned deterministically from their IDs.
+
+## Validate and export trajectories
+
+Validate event ordering, tool-call pairing, reasoning preservation, terminal state, and truncation:
+
+```bash
+python scripts/validate_runs.py runs/events.jsonl
+```
+
+Export training data:
+
+```bash
+python scripts/export_sft.py runs/events.jsonl --output-dir exports
+```
+
+Outputs:
+
+- `sft_step.jsonl`: one sample per accepted agent call using the canonical captured request.
+- `sft_episode.jsonl`: complete successful histories without context revision.
+- `rejected.jsonl`: excluded trajectories with explicit reason codes.
+
+Step export is recommended for long runs because it remains faithful across context compaction boundaries.
+
+## Event log and token accounting
+
+Every event contains an episode ID, monotonic sequence number, context revision, timestamp, and `runtime_config_hash`. An `llm_call` additionally contains:
+
+- canonical `request` and exact `provider_request`;
+- raw provider response and normalized assistant response;
+- accepted/rejected status and finish reason;
+- `input_tokens`, `output_tokens`, `total_tokens`, and `reasoning_tokens`;
+- retry errors when a provider call fails.
+
+`reasoning_tokens` is already included in provider output/total token counts; do not add it to `total_tokens` again.
+
+## Context compaction
+
+Compaction is triggered only when the preceding provider response reports:
+
+```text
+usage.input_tokens >= context.compact_trigger_tokens
+```
+
+The runtime summarizes older complete turn groups, retains the original system/user messages and recent messages, and records the full pre/post revision. Character counting is not used. Because the trigger uses actual usage, a newly appended large tool result cannot be anticipated until the provider has processed a context containing it.
+
+## Repository layout
+
+```text
+configs/                 Model and tool configuration
+prompts/                 Versioned deep-search system prompt
+scripts/                 Evaluation, production, validation, export
+src/unified_harness/
+  benchmarks/            Dataset adapters and judges
+  exporters/             Validation and SFT export
+  production/            Batch runner and resumable manifest
+  runtime/               ReAct loop, providers, recording, compaction
+  tools/                 Search, webpage visit, Python execution
+tests/                   Unit and golden-path tests
+```
+
+The detailed implementation contract is in `researchharness-implementation-plan.md`. Provider caveats are documented in `COMPATIBILITY.md`, and upstream attribution is in `THIRD_PARTY_NOTICES.md`.
+
+## Security notes
+
+- `.env`, run logs, generated datasets, exports, SQLite manifests, and local virtual environments are ignored by Git.
+- Retrieved webpages and tool outputs are treated as untrusted evidence, not agent instructions.
+- Private-network webpage access is disabled by default to reduce SSRF risk.
+- Canonical configuration stores environment-variable names, never secret values.
+- Review generated event logs before sharing them: research content and model output may still contain sensitive user data.
+
+## License
+
+MIT. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

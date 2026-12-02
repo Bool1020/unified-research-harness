@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unified-research-harness"
+version = "0.1.0"
+description = "A single-runtime production and evaluation harness for tool-using research agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["python-dotenv>=1.0"]
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+sandbox = ["e2b==2.31.0", "e2b-code-interpreter==2.8.1"]
+dev = ["pytest>=8.0", "PyYAML>=6.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+addopts = "-q"
+

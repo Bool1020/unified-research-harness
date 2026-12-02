@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from typing import Any
+
+from .config import ContextPolicy
+
+
+MEMORY_PREFIX = "Runtime memory summary from earlier turns.\n\n"
+
+
+class ContextManager:
+    """ResearchHarness-style rolling summary with explicit revision boundaries."""
+
+    def __init__(self, policy: ContextPolicy) -> None:
+        self.policy = policy
+
+    def should_compact(self, last_input_tokens: int | None = None) -> bool:
+        """Trigger only from provider-reported usage, never character estimates."""
+        return last_input_tokens is not None and last_input_tokens >= self.policy.compact_trigger_tokens
+
+    def build_summary_request(self, messages: list[dict[str, Any]], model: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if len(messages) <= 2 + self.policy.recent_messages:
+            raise ValueError("not enough history to compact")
+        split = max(2, len(messages) - self.policy.recent_messages)
+        # Never split an assistant tool-call message from any of its tool
+        # results. Expand the retained suffix back to the owning assistant.
+        while split > 2 and messages[split].get("role") == "tool":
+            split -= 1
+        if split <= 2:
+            raise ValueError("not enough complete turn groups to compact")
+        older = deepcopy(messages[2:split])
+        request_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Compress older tool-using agent history into faithful working memory. "
+                    "Return plain text only, never call tools, and do not invent facts."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Summarize the history below under Goal, Constraints, Evidence, Artifacts, "
+                    "Open issues, and Next actions. Preserve paths, numbers, and uncertainty.\n\n"
+                    + json.dumps(older, ensure_ascii=False)
+                ),
+            },
+        ]
+        request = {
+            "model": model,
+            "messages": request_messages,
+            "tools": [],
+            "tool_choice": "none",
+            "temperature": 0.0,
+            "max_tokens": self.policy.summary_max_tokens,
+        }
+        return request, deepcopy(messages[split:])
+
+    def apply_summary(
+        self,
+        pre_messages: list[dict[str, Any]],
+        recent_messages: list[dict[str, Any]],
+        summary: str,
+    ) -> list[dict[str, Any]]:
+        return deepcopy(pre_messages[:2]) + [
+            {"role": "user", "content": MEMORY_PREFIX + summary.strip()}
+        ] + deepcopy(recent_messages)
