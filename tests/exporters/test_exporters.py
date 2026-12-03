@@ -38,3 +38,27 @@ def test_corrupt_tool_pair_is_rejected():
     validation = validate_episode(events)
     assert not validation.valid_for_step
     assert "TOOL_PAIRING" in validation.reason_codes
+
+
+def test_episode_export_preserves_runtime_finalization_message():
+    call = {"id": "c1", "type": "function", "function": {"name": "echo", "arguments": '{"value":1}'}}
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "final", "tool_calls": []}),
+    ])
+    config = RuntimeConfig(model="fake", max_turns=2, retry=RetryPolicy(max_attempts=1))
+    recorder = MemoryEventRecorder()
+    run_episode(
+        EpisodeInput("forced-export", "q"),
+        config,
+        ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: value)]),
+        recorder,
+        provider,
+    )
+
+    episodes, rejected = export_episode_samples(recorder.events)
+
+    assert rejected is None
+    assert [message["role"] for message in episodes[0]["messages"]] == [
+        "system", "user", "assistant", "tool", "user", "assistant"
+    ]

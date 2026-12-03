@@ -23,6 +23,10 @@ class RetryPolicy:
     def __post_init__(self) -> None:
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
+        if self.initial_backoff_seconds < 0 or self.max_backoff_seconds < 0:
+            raise ValueError("retry backoff must not be negative")
+        if self.initial_backoff_seconds > self.max_backoff_seconds:
+            raise ValueError("initial_backoff_seconds must not exceed max_backoff_seconds")
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class RuntimeConfig:
     max_tool_calls: int = 64
     max_total_tokens: int | None = None
     time_budget_seconds: float = 900.0
+    model_timeout_seconds: float = 120.0
     tool_timeout_seconds: float = 60.0
     tool_choice: str = "auto"
     native_fc_only: bool = True
@@ -74,6 +79,8 @@ class RuntimeConfig:
             raise ValueError("api_protocol must be 'chat_completions' or 'responses'")
         if self.max_turns < 1 or self.max_tool_calls < 0:
             raise ValueError("invalid runtime budget")
+        if self.time_budget_seconds <= 0 or self.model_timeout_seconds <= 0 or self.tool_timeout_seconds <= 0:
+            raise ValueError("runtime and request timeouts must be positive")
         if self.upstream_commit in {"", "unlocked"}:
             raise ValueError("upstream_commit must be locked")
 

@@ -20,5 +20,6 @@ exports/
 *.sqlite3-wal
 benchmarks/*_smoke.jsonl
 benchmarks/*.csv
+benchmarks/widesearch_gold/
 /test.json
 configs/runtime.local.yaml

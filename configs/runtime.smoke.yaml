@@ -12,6 +12,7 @@ runtime:
   max_turns: 6
   max_tool_calls: 12
   time_budget_seconds: 300
+  model_timeout_seconds: 120
   tool_timeout_seconds: 90
   native_fc_only: true
   parallel_tool_calls: true

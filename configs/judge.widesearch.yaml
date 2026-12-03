@@ -1,0 +1,15 @@
+judge:
+  # For a leaderboard-comparable run, replace this with
+  # gpt-4.1-2025-04-14 and an endpoint that serves that exact model.
+  model: GLM-5.3-Flash
+  endpoint: https://dsh2026.claxlink.top:36508/v1
+  api_key_env: NEW_API_KEY
+  api_protocol: chat_completions
+  temperature: 0.0
+  max_output_tokens: 10240
+  timeout_seconds: 300
+  retry:
+    max_attempts: 6
+    initial_backoff_seconds: 1.0
+    max_backoff_seconds: 16.0
+

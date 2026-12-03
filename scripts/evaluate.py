@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from itertools import islice
 import json
 from pathlib import Path
 
@@ -25,11 +26,20 @@ def main() -> int:
     parser.add_argument("--events", default="runs/evaluation-events.jsonl")
     parser.add_argument("--output", default="runs/evaluation-report.json")
     parser.add_argument("--production-config-hash")
+    parser.add_argument("--sample-id", help="Run only the benchmark sample with this ID.")
+    parser.add_argument("--limit", type=int, help="Run at most this many selected samples.")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
     config = RuntimeConfig.from_yaml(args.config)
     adapter = ADAPTERS[args.benchmark]()
+    records = adapter.load(args.dataset)
+    if args.sample_id is not None:
+        records = (record for record in records if record.episode.id == args.sample_id)
+    if args.limit is not None:
+        records = islice(records, args.limit)
     report = evaluate(
-        adapter, adapter.load(args.dataset), config=config, tools=tools_from_yaml(args.tools_config),
+        adapter, records, config=config, tools=tools_from_yaml(args.tools_config),
         recorder=JsonlEventRecorder(args.events),
         provider=provider_for_config(config),
         expected_config_hash=args.production_config_hash,

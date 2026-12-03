@@ -1,6 +1,11 @@
+from urllib import error
+
+import pytest
+
 from fake_provider import raw_response
 from unified_harness.runtime.model_adapter import (
     OpenAICompatibleProvider,
+    ProviderError,
     normalize_provider_response,
     normalize_responses_response,
     to_responses_request,
@@ -63,3 +68,18 @@ def test_responses_output_and_encrypted_reasoning_are_preserved_for_replay():
     assert wire["input"][4] == {"type": "function_call_output", "call_id": "call_1", "output": "result"}
     assert wire["max_output_tokens"] == 100
     assert "temperature" not in wire and "top_p" not in wire
+
+
+@pytest.mark.parametrize(("status_code", "retryable"), [(400, False), (401, False), (429, True), (503, True)])
+def test_http_status_controls_provider_retryability(monkeypatch, status_code, retryable):
+    def fail(*args, **kwargs):
+        raise error.HTTPError("https://example.test", status_code, "test failure", {}, None)
+
+    monkeypatch.setattr("unified_harness.runtime.model_adapter.request.urlopen", fail)
+    provider = OpenAICompatibleProvider("https://example.test/v1", api_key="test")
+
+    with pytest.raises(ProviderError) as caught:
+        provider.complete({"model": "fake", "messages": []}, timeout=1)
+
+    assert caught.value.status_code == status_code
+    assert caught.value.retryable is retryable

@@ -7,6 +7,7 @@ from unified_harness import EpisodeInput, MemoryEventRecorder, RuntimeConfig, To
 from unified_harness.runtime.config import ContextPolicy, RetryPolicy
 from unified_harness.schemas.episode import EpisodeStatus
 from unified_harness.runtime.model_adapter import normalize_responses_response
+from unified_harness.runtime.react_runtime import FINALIZATION_PROMPT
 
 
 def config(**kwargs):
@@ -112,3 +113,49 @@ def test_provider_wire_request_is_recorded_separately():
     assert call["provider_request"]["input"][0]["content"] == "question"
     assert call["reasoning_tokens"] == 2
     assert result.usage["reasoning_tokens"] == 2
+
+
+def test_last_turn_disables_tools_and_forces_a_final_answer():
+    tool_call = {
+        "id": "search-1",
+        "type": "function",
+        "function": {"name": "echo", "arguments": '{"value":"evidence"}'},
+    }
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": [tool_call]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "grounded final", "tool_calls": []}),
+    ])
+    recorder = MemoryEventRecorder()
+    registry = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: value)])
+
+    result = run_episode(EpisodeInput("forced-final", "research"), config(max_turns=2), registry, recorder, provider)
+
+    assert result.status == EpisodeStatus.SUCCEEDED
+    assert result.final_response == "grounded final"
+    assert provider.requests[1]["tools"] == []
+    assert provider.requests[1]["tool_choice"] == "none"
+    assert provider.requests[1]["parallel_tool_calls"] is False
+    assert provider.requests[1]["messages"][-1] == {"role": "user", "content": FINALIZATION_PROMPT}
+    assert any(event["event_type"] == "finalization_started" for event in recorder.events)
+    assert not any(event["event_type"] == "budget_exhausted" for event in recorder.events)
+
+
+def test_provider_tool_call_during_forced_finalization_fails_explicitly():
+    tool_call = {
+        "id": "bad-final-call",
+        "type": "function",
+        "function": {"name": "echo", "arguments": '{"value":"x"}'},
+    }
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": [tool_call]}, "tool_calls"),
+    ])
+    result = run_episode(
+        EpisodeInput("bad-final", "q"),
+        config(max_turns=1),
+        ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: value)]),
+        MemoryEventRecorder(),
+        provider,
+    )
+
+    assert result.status == EpisodeStatus.FAILED
+    assert "forced finalization" in str(result.error)

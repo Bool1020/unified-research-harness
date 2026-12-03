@@ -41,3 +41,18 @@ def test_widesearch_keeps_raw_query(tmp_path):
     record = next(iter(WideSearchAdapter().load(write_row(tmp_path, {"id": "1", "query": "Make table", "answer": ["A"]}))))
     assert record.episode.query == "Make table"
     assert record.episode.metadata["benchmark_protocol"] == "raw-query"
+
+
+def test_widesearch_accepts_official_unscored_schema(tmp_path):
+    adapter = WideSearchAdapter()
+    record = next(iter(adapter.load(write_row(tmp_path, {
+        "instance_id": "ws_en_001", "query": "Make table", "evaluation": "{}", "language": "en"
+    }))))
+    result = EpisodeResult(
+        episode_id="ws_en_001", status=EpisodeStatus.SUCCEEDED,
+        runtime_config_hash="hash", final_response="table", messages=[],
+    )
+
+    assert record.episode.id == "ws_en_001"
+    assert record.episode.metadata["benchmark_protocol"] == "official-widesearch"
+    assert adapter.judge(result, record.reference)["unscored"] is True

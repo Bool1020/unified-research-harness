@@ -9,7 +9,16 @@ from urllib import error, request
 
 
 class ProviderError(RuntimeError):
-    """A retryable provider transport or protocol failure."""
+    """A provider failure with an explicit retry classification."""
+
+    def __init__(self, message: str, *, retryable: bool = True, status_code: int | None = None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+def _http_status_is_retryable(status_code: int) -> bool:
+    return status_code in {408, 409, 425, 429} or 500 <= status_code <= 599
 
 
 @dataclass
@@ -103,8 +112,15 @@ class OpenAICompatibleProvider:
         try:
             with request.urlopen(http_request, timeout=timeout) as response:
                 raw = json.loads(response.read().decode("utf-8"))
-        except (error.URLError, error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            raise ProviderError(f"provider request failed: {exc}") from exc
+        except error.HTTPError as exc:
+            status_code = int(exc.code)
+            raise ProviderError(
+                f"provider request failed with HTTP {status_code}: {exc.reason}",
+                retryable=_http_status_is_retryable(status_code),
+                status_code=status_code,
+            ) from exc
+        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ProviderError(f"provider request failed: {exc}", retryable=True) from exc
         response = normalize_provider_response(raw)
         response.request_payload = deepcopy(request_payload)
         return response
@@ -272,8 +288,15 @@ class OpenAIResponsesProvider:
         try:
             with request.urlopen(http_request, timeout=timeout) as response:
                 raw = json.loads(response.read().decode("utf-8"))
-        except (error.URLError, error.HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-            raise ProviderError(f"provider request failed: {exc}") from exc
+        except error.HTTPError as exc:
+            status_code = int(exc.code)
+            raise ProviderError(
+                f"provider request failed with HTTP {status_code}: {exc.reason}",
+                retryable=_http_status_is_retryable(status_code),
+                status_code=status_code,
+            ) from exc
+        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise ProviderError(f"provider request failed: {exc}", retryable=True) from exc
         normalized = normalize_responses_response(raw)
         normalized.request_payload = wire_payload
         return normalized

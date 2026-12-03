@@ -23,13 +23,20 @@ def export_episode_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str,
         return [], {"episode_id": episode_id, "runtime_config_hash": config_hash,
                     "reason_codes": ["NO_ACCEPTED_CALLS"], "details": []}
     reconstructed = deepcopy(agent_calls[0]["request"]["messages"])
+    seen_accepted_agent_call = False
     for event in events:
-        if event.get("event_type") == "llm_call" and event.get("call_kind") == "agent" and event.get("accepted"):
+        if event.get("event_type") == "finalization_started":
+            # The first accepted request is used as the reconstruction base, so
+            # only runtime messages introduced after that boundary are appended.
+            if seen_accepted_agent_call:
+                reconstructed.append(deepcopy(event["message"]))
+        elif event.get("event_type") == "llm_call" and event.get("call_kind") == "agent" and event.get("accepted"):
             if event["request"]["messages"] != reconstructed:
                 return [], {"episode_id": episode_id, "runtime_config_hash": config_hash,
                             "reason_codes": ["HISTORY_REWRITE"],
                             "details": [f"request mismatch at sequence {event['sequence']}"]}
             reconstructed.append(deepcopy(event["response"]))
+            seen_accepted_agent_call = True
         elif event.get("event_type") == "tool_finished":
             reconstructed.append(deepcopy(event["message"]))
     return [{

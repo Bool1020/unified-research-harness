@@ -15,6 +15,7 @@ dependencies = ["python-dotenv>=1.0"]
 yaml = ["PyYAML>=6.0"]
 sandbox = ["e2b==2.31.0", "e2b-code-interpreter==2.8.1"]
 dev = ["pytest>=8.0", "PyYAML>=6.0"]
+widesearch = ["dateparser>=1.2.2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

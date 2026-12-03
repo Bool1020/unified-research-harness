@@ -17,6 +17,11 @@ from .tool_registry import ToolRegistry
 
 
 _FALLBACK_PATTERN = re.compile(r"<\s*(tool_call|function_call|tool)\b", re.IGNORECASE)
+FINALIZATION_PROMPT = (
+    "This is the final model turn. Do not call tools. Using only the evidence already collected, "
+    "produce the best possible final answer now. Follow the original requested output format, "
+    "and state any remaining uncertainty explicitly."
+)
 
 
 def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, str]:
@@ -85,7 +90,8 @@ def run_episode(
         final_request = deepcopy(request_payload)
         for attempt in range(1, config.retry.max_attempts + 1):
             try:
-                response = provider.complete(deepcopy(final_request), timeout=max(0.001, _remaining_time(started, config)))
+                timeout = min(config.model_timeout_seconds, max(0.001, _remaining_time(started, config)))
+                response = provider.complete(deepcopy(final_request), timeout=timeout)
                 add_usage(response.usage)
                 response_calls = response.message.get("tool_calls") or []
                 response_content = response.message.get("content")
@@ -111,7 +117,10 @@ def run_episode(
                 )
                 return response
             except Exception as exc:
-                retryable = isinstance(exc, (ProviderError, TimeoutError, ConnectionError))
+                retryable = (
+                    exc.retryable if isinstance(exc, ProviderError)
+                    else isinstance(exc, (TimeoutError, ConnectionError))
+                )
                 emit(
                     "llm_call",
                     call_kind=kind,
@@ -125,6 +134,8 @@ def run_episode(
                     finish_reason=None,
                     accepted=False,
                     error=f"{type(exc).__name__}: {exc}",
+                    retryable=retryable,
+                    provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
                 )
                 if not retryable or attempt >= config.retry.max_attempts:
                     raise
@@ -132,7 +143,15 @@ def run_episode(
                     config.retry.max_backoff_seconds,
                     config.retry.initial_backoff_seconds * (2 ** (attempt - 1)),
                 )
-                emit("retry", operation="llm_call", attempt=attempt, delay_seconds=delay, error=str(exc))
+                emit(
+                    "retry",
+                    operation="llm_call",
+                    attempt=attempt,
+                    next_attempt=attempt + 1,
+                    delay_seconds=delay,
+                    error=str(exc),
+                    provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
+                )
                 if delay:
                     time.sleep(min(delay, max(0.0, _remaining_time(started, config))))
         raise AssertionError("unreachable")
@@ -192,17 +211,33 @@ def run_episode(
                              trigger_input_tokens=compaction_trigger_input_tokens,
                              trigger_threshold_tokens=config.context.compact_trigger_tokens)
 
+            force_finalize = turns == config.max_turns - 1 or tool_count >= config.max_tool_calls
+            if force_finalize:
+                finalization_message = {"role": "user", "content": FINALIZATION_PROMPT}
+                messages.append(finalization_message)
+                emit(
+                    "finalization_started",
+                    reason="turn_budget" if turns == config.max_turns - 1 else "tool_budget",
+                    message=finalization_message,
+                    turns_used=turns,
+                    tool_calls_used=tool_count,
+                )
+
             request_payload: dict[str, Any] = {
                 "model": config.model,
                 "messages": deepcopy(messages),
-                "tools": tools.schemas(),
-                "tool_choice": config.tool_choice,
+                "tools": [] if force_finalize else tools.schemas(),
+                "tool_choice": "none" if force_finalize else config.tool_choice,
                 "temperature": config.temperature,
                 "top_p": config.top_p,
                 "max_tokens": config.max_output_tokens,
-                "parallel_tool_calls": config.parallel_tool_calls,
+                "parallel_tool_calls": False if force_finalize else config.parallel_tool_calls,
                 **deepcopy(config.extra_body),
             }
+            if force_finalize:
+                # Provider-specific extra_body fields must not be able to undo
+                # the runtime's final-turn safety boundary.
+                request_payload.update(tools=[], tool_choice="none", parallel_tool_calls=False)
             response = call_model(request_payload, kind="agent")
             turns += 1
             assistant = deepcopy(response.message)
@@ -214,6 +249,16 @@ def run_episode(
                 messages.append(assistant)
                 emit("native_fc_rejected", reason="text_or_xml_tool_fallback", response=assistant)
                 return finish(EpisodeStatus.REJECTED, None, "non-native tool-call fallback detected")
+
+            if force_finalize and calls:
+                messages.append(assistant)
+                emit("finalization_failed", reason="tool_calls_returned", response=assistant)
+                return finish(EpisodeStatus.FAILED, None, "provider returned tool calls during forced finalization")
+
+            if force_finalize and not str(content or "").strip():
+                messages.append(assistant)
+                emit("finalization_failed", reason="empty_response", response=assistant)
+                return finish(EpisodeStatus.FAILED, None, "provider returned an empty forced final answer")
 
             if not calls:
                 messages.append(assistant)

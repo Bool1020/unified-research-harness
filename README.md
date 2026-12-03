@@ -17,6 +17,8 @@ The runtime retains the core behavior of [`InternScience/ResearchHarness@72e8a44
 - BrowseComp, DeepSearchQA, and WideSearch adapters.
 - Step-level and episode-level SFT export with trajectory validation.
 - Parallel workers, deterministic sharding, multiple rollouts, and SQLite-backed resume.
+- A reserved final turn that disables tools and converts collected evidence into an answer.
+- Classified provider retries for network failures, timeouts, rate limits, and transient server errors.
 
 ## Requirements
 
@@ -34,7 +36,7 @@ cd unified-research-harness
 
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e '.[dev,sandbox]'
+python -m pip install -e '.[dev,sandbox,widesearch]'
 
 cp .env.example .env
 ```
@@ -80,7 +82,12 @@ Important fields:
 | `api_protocol` | `chat_completions` for compatible gateways, or `responses` for OpenAI Responses. |
 | `system_prompt_file` | Versioned system prompt loaded at startup. |
 | `max_turns` / `max_tool_calls` | Per-episode safety budgets. |
+| `model_timeout_seconds` | Timeout for one provider attempt; independent of the whole-episode time budget. |
 | `extra_body` | Provider-specific request fields. |
+
+The last available model turn is reserved for synthesis: the runtime appends a finalization instruction, sends no tool schemas, and sets `tool_choice: none`. If the tool-call budget is reached earlier, the same finalization boundary is used on the next turn. The instruction is recorded as a canonical event and remains present in full-episode SFT export.
+
+Provider requests use exponential-backoff retries. Network failures, timeouts, HTTP 408/409/425/429, and HTTP 5xx are retryable; ordinary HTTP 4xx errors such as invalid credentials fail immediately. Configure the number of attempts and backoff under `runtime.retry`.
 
 For GPT reasoning models, copy `configs/runtime.gpt.example.yaml` and set `OPENAI_API_KEY` in `.env`. The example uses:
 
@@ -150,6 +157,42 @@ python scripts/evaluate.py BENCHMARK DATASET.jsonl \
 ```
 
 `BENCHMARK` is one of `browsecomp`, `deepsearchqa`, or `widesearch`.
+
+For WideSearch, use the larger-budget 64K configuration:
+
+```bash
+python scripts/evaluate.py widesearch DATASET.jsonl \
+  --config configs/runtime.widesearch.yaml \
+  --tools-config configs/tools.yaml \
+  --sample-id ws_en_021 \
+  --output runs/widesearch-report.json
+```
+
+`--sample-id` selects one record by ID and `--limit N` caps the number of records, which is useful before starting a full benchmark run.
+
+### Grade WideSearch with the official table protocol
+
+WideSearch gold tables are distributed separately from the query JSONL as
+`widesearch_gold/<instance_id>.csv` in the official Hugging Face dataset. Keep
+them under `benchmarks/widesearch_gold/`; that directory is ignored by Git.
+
+Research generation and judging are separate, so saved answers can be graded
+again without rerunning the agent:
+
+```bash
+python scripts/grade_widesearch.py \
+  --dataset runs/widesearch-official.jsonl \
+  --gold-dir benchmarks/widesearch_gold \
+  --responses runs/widesearch-report.json \
+  --judge-config configs/judge.widesearch.yaml \
+  --output runs/widesearch-graded.json
+```
+
+The grader follows the official Markdown-table parsing, LLM-assisted header and
+primary-key alignment, per-column metrics, and row/item precision, recall, and
+F1 calculation. `configs/judge.widesearch.yaml` currently uses the configured
+GLM gateway for a protocol-compatible smoke test. Leaderboard-comparable runs
+must instead use the official `gpt-4.1-2025-04-14` judge configuration.
 
 Accepted JSONL fields:
 
