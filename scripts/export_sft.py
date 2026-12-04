@@ -24,6 +24,7 @@ def main() -> int:
         if episode_rejection:
             rejected.append({"export": "episode", **episode_rejection})
     write_jsonl(f"{args.output_dir}/sft_step.jsonl", steps)
+    write_jsonl(f"{args.output_dir}/sft_step_eligible.jsonl", [row for row in steps if row.get("training_eligible", True)])
     write_jsonl(f"{args.output_dir}/sft_episode.jsonl", episodes)
     write_jsonl(f"{args.output_dir}/rejected.jsonl", rejected)
     print(f"step={len(steps)} episode={len(episodes)} rejected={len(rejected)}")

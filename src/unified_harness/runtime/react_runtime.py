@@ -12,6 +12,7 @@ from unified_harness.schemas.events import CanonicalEvent
 from .config import RuntimeConfig
 from .context_manager import ContextManager
 from .model_adapter import ModelProvider, ProviderError, ProviderResponse, provider_for_config
+from .policy import CandidateAssessment, CandidateResolution, EpisodePolicy, NoGuidancePolicy, RuntimeSnapshot, TurnPlan
 from .recorder import EventRecorder
 from .tool_registry import ToolRegistry
 
@@ -24,16 +25,55 @@ FINALIZATION_PROMPT = (
 )
 
 
-def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, str]:
-    call_id = str(call.get("id") or "")
+def _tool_call_parts(call: dict[str, Any]) -> tuple[str, str, str | dict[str, Any]]:
     function = call.get("function") or {}
-    return call_id, str(function.get("name") or ""), function.get("arguments", "{}")
+    return str(call.get("id") or ""), str(function.get("name") or ""), function.get("arguments", "{}")
 
 
 def _result_content(result: Any) -> str:
-    if isinstance(result, str):
-        return result
-    return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+    return result if isinstance(result, str) else json.dumps(
+        result, ensure_ascii=False, separators=(",", ":"), default=str,
+    )
+
+
+def _validate_bootstrap(
+    base_messages: list[dict[str, Any]], messages: list[dict[str, Any]],
+) -> tuple[int, int, set[str]]:
+    """Validate a complete assistant/tool prefix without knowing its origin."""
+    if messages[: len(base_messages)] != base_messages:
+        raise ValueError("policy bootstrap must preserve the runtime system/user messages exactly")
+    index = len(base_messages)
+    turns = 0
+    tool_count = 0
+    seen_ids: set[str] = set()
+    while index < len(messages):
+        assistant = messages[index]
+        if assistant.get("role") != "assistant":
+            raise ValueError("policy bootstrap may append only complete assistant/tool rounds")
+        calls = assistant.get("tool_calls") or []
+        if not isinstance(calls, list) or not calls:
+            raise ValueError("policy bootstrap cannot copy a terminal assistant answer")
+        index += 1
+        expected: list[str] = []
+        for call in calls:
+            call_id, name, arguments = _tool_call_parts(call)
+            if not call_id or not name or call_id in seen_ids or call_id in expected:
+                raise ValueError("policy bootstrap contains a malformed or duplicate tool call")
+            parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+            if not isinstance(parsed, dict):
+                raise ValueError("policy bootstrap tool arguments must be JSON objects")
+            expected.append(call_id)
+        for call_id in expected:
+            if index >= len(messages):
+                raise ValueError("policy bootstrap ends before all tool results")
+            tool_message = messages[index]
+            if tool_message.get("role") != "tool" or str(tool_message.get("tool_call_id") or "") != call_id:
+                raise ValueError("policy bootstrap tool results are missing or out of order")
+            index += 1
+            seen_ids.add(call_id)
+        turns += 1
+        tool_count += len(expected)
+    return turns, tool_count, seen_ids
 
 
 def run_episode(
@@ -42,25 +82,25 @@ def run_episode(
     tools: ToolRegistry,
     recorder: EventRecorder,
     provider: ModelProvider | None = None,
+    policy: EpisodePolicy | None = None,
 ) -> EpisodeResult:
-    """Run the repository's only ReAct loop.
-
-    Production and every benchmark adapter call this function directly. Every
-    request is captured at the provider boundary before history can change.
-    """
+    """Run the repository's single ReAct loop with an optional external policy."""
     if tools.version != config.tool_registry_version:
         raise ValueError(
             f"tool registry version {tools.version!r} does not match config {config.tool_registry_version!r}"
         )
     provider = provider or provider_for_config(config)
+    policy = policy or NoGuidancePolicy()
+    policy_identity = deepcopy(policy.identity)
     config_hash = config.config_hash
     sequence = 0
     revision = 0
     started = time.monotonic()
-    messages: list[dict[str, Any]] = [
+    base_messages: list[dict[str, Any]] = [
         {"role": "system", "content": config.system_prompt},
         {"role": "user", "content": episode.query},
     ]
+    messages = deepcopy(base_messages)
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "reasoning_tokens": 0}
     turns = 0
     tool_count = 0
@@ -72,12 +112,9 @@ def run_episode(
         nonlocal sequence
         sequence += 1
         recorder.record(CanonicalEvent(
-            event_type=event_type,
-            episode_id=episode.id,
-            sequence=sequence,
-            context_revision=revision,
-            runtime_config_hash=config_hash,
-            data=deepcopy(data),
+            event_type=event_type, episode_id=episode.id, sequence=sequence,
+            context_revision=revision, runtime_config_hash=config_hash,
+            data=deepcopy({**policy_identity, **data}),
         ))
 
     def add_usage(call_usage: dict[str, int]) -> None:
@@ -86,96 +123,92 @@ def run_episode(
             usage[key] += int(call_usage.get(key, 0) or 0)
         last_input_tokens = int(call_usage.get("input_tokens", 0) or 0)
 
-    def call_model(request_payload: dict[str, Any], *, kind: str) -> ProviderResponse:
+    def request_model(
+        request_payload: dict[str, Any], *, kind: str, candidate_attempt: int | None = None,
+    ) -> tuple[ProviderResponse, dict[str, Any]]:
         final_request = deepcopy(request_payload)
-        for attempt in range(1, config.retry.max_attempts + 1):
+        for provider_attempt in range(1, config.retry.max_attempts + 1):
             try:
                 timeout = min(config.model_timeout_seconds, max(0.001, _remaining_time(started, config)))
                 response = provider.complete(deepcopy(final_request), timeout=timeout)
                 add_usage(response.usage)
-                response_calls = response.message.get("tool_calls") or []
-                response_content = response.message.get("content")
-                accepted = not (
-                    kind == "agent"
-                    and config.native_fc_only
-                    and not response_calls
-                    and isinstance(response_content, str)
-                    and _FALLBACK_PATTERN.search(response_content)
-                )
-                emit(
-                    "llm_call",
-                    call_kind=kind,
-                    attempt=attempt,
-                    request=final_request,
-                    provider_request=response.request_payload or final_request,
-                    raw_response=response.raw_response,
-                    response=response.message,
-                    usage=response.usage,
-                    reasoning_tokens=int(response.usage.get("reasoning_tokens", 0) or 0),
-                    finish_reason=response.finish_reason,
-                    accepted=accepted,
-                )
-                return response
+                return response, {
+                    "call_kind": kind, "attempt": provider_attempt,
+                    "candidate_attempt": candidate_attempt, "request": final_request,
+                    "provider_request": response.request_payload or final_request,
+                    "raw_response": response.raw_response, "response": response.message,
+                    "usage": response.usage,
+                    "reasoning_tokens": int(response.usage.get("reasoning_tokens", 0) or 0),
+                    "finish_reason": response.finish_reason,
+                }
             except Exception as exc:
-                retryable = (
-                    exc.retryable if isinstance(exc, ProviderError)
-                    else isinstance(exc, (TimeoutError, ConnectionError))
-                )
+                retryable = exc.retryable if isinstance(exc, ProviderError) else isinstance(exc, (TimeoutError, ConnectionError))
                 emit(
-                    "llm_call",
-                    call_kind=kind,
-                    attempt=attempt,
-                    request=final_request,
-                    provider_request=None,
-                    raw_response=None,
-                    response=None,
-                    usage={},
-                    reasoning_tokens=0,
-                    finish_reason=None,
-                    accepted=False,
-                    error=f"{type(exc).__name__}: {exc}",
+                    "llm_call", call_kind=kind, attempt=provider_attempt,
+                    candidate_attempt=candidate_attempt, request=final_request,
+                    provider_request=None, raw_response=None, response=None, usage={}, reasoning_tokens=0,
+                    finish_reason=None, accepted=False, error=f"{type(exc).__name__}: {exc}",
                     retryable=retryable,
                     provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
                 )
-                if not retryable or attempt >= config.retry.max_attempts:
+                if not retryable or provider_attempt >= config.retry.max_attempts:
                     raise
-                delay = min(
-                    config.retry.max_backoff_seconds,
-                    config.retry.initial_backoff_seconds * (2 ** (attempt - 1)),
-                )
+                delay = min(config.retry.max_backoff_seconds, config.retry.initial_backoff_seconds * (2 ** (provider_attempt - 1)))
                 emit(
-                    "retry",
-                    operation="llm_call",
-                    attempt=attempt,
-                    next_attempt=attempt + 1,
-                    delay_seconds=delay,
-                    error=str(exc),
+                    "retry", operation="llm_call", attempt=provider_attempt,
+                    next_attempt=provider_attempt + 1, delay_seconds=delay, error=str(exc),
                     provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
                 )
                 if delay:
                     time.sleep(min(delay, max(0.0, _remaining_time(started, config))))
         raise AssertionError("unreachable")
 
-    def finish(status: EpisodeStatus, final: str | None, error: str | None = None) -> EpisodeResult:
-        result = EpisodeResult(
-            episode_id=episode.id,
-            status=status,
-            runtime_config_hash=config_hash,
-            final_response=final,
-            messages=deepcopy(messages),
-            usage=dict(usage),
-            turns=turns,
-            tool_calls=tool_count,
-            context_revision=revision,
-            error=error,
-            metadata=deepcopy(episode.metadata),
+    def call_and_emit(request_payload: dict[str, Any], *, kind: str) -> ProviderResponse:
+        response, event = request_model(request_payload, kind=kind)
+        calls = response.message.get("tool_calls") or []
+        content = response.message.get("content")
+        accepted = not (
+            kind == "agent" and config.native_fc_only and not calls
+            and isinstance(content, str) and _FALLBACK_PATTERN.search(content)
         )
-        event_type = "episode_finished" if status == EpisodeStatus.SUCCEEDED else "episode_failed"
-        emit(event_type, status=status.value, result=result.to_dict(), error=error)
+        emit("llm_call", **event, accepted=accepted)
+        return response
+
+    def snapshot() -> RuntimeSnapshot:
+        return RuntimeSnapshot(
+            episode=episode, messages=deepcopy(messages), turns=turns,
+            tool_calls=tool_count, usage=dict(usage), tools=deepcopy(tools.schemas()),
+        )
+
+    def finish(status: EpisodeStatus, final: str | None, error: str | None = None) -> EpisodeResult:
+        metadata = deepcopy(episode.metadata)
+        if policy_identity:
+            metadata["experiment"] = deepcopy(policy_identity)
+        result = EpisodeResult(
+            episode_id=episode.id, status=status, runtime_config_hash=config_hash,
+            final_response=final, messages=deepcopy(messages), usage=dict(usage),
+            turns=turns, tool_calls=tool_count, context_revision=revision,
+            error=error, metadata=metadata,
+        )
+        emit(
+            "episode_finished" if status == EpisodeStatus.SUCCEEDED else "episode_failed",
+            status=status.value, result=result.to_dict(), error=error,
+        )
         return result
 
     try:
         emit("episode_started", episode={"id": episode.id, "query": episode.query, "metadata": episode.metadata})
+        bootstrap = policy.bootstrap(episode, deepcopy(base_messages), deepcopy(tools.schemas()))
+        copied_turns, copied_tools, copied_ids = _validate_bootstrap(base_messages, bootstrap.messages)
+        if copied_turns != bootstrap.copied_turns or copied_tools != bootstrap.copied_tool_calls:
+            raise ValueError("policy bootstrap declared counts do not match its messages")
+        messages = deepcopy(bootstrap.messages)
+        turns, tool_count, seen_tool_ids = copied_turns, copied_tools, copied_ids
+        emit(
+            "policy_bootstrap", copied_turns=copied_turns, copied_tool_calls=copied_tools,
+            audit=bootstrap.audit, messages=messages,
+        )
+
         while turns < config.max_turns:
             if _remaining_time(started, config) <= 0:
                 emit("budget_exhausted", budget="time", limit=config.time_budget_seconds)
@@ -185,81 +218,153 @@ def run_episode(
                 return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "token budget exhausted")
 
             if context.should_compact(last_input_tokens):
-                compaction_trigger_input_tokens = last_input_tokens
+                trigger_tokens = last_input_tokens
                 try:
                     summary_request, recent = context.build_summary_request(messages, config.model)
                 except ValueError:
                     summary_request = None
                 if summary_request is not None:
                     pre_messages = deepcopy(messages)
-                    summary_response = call_model(summary_request, kind="compaction")
+                    summary_response = call_and_emit(summary_request, kind="compaction")
                     summary_text = str(summary_response.message.get("content") or "").strip()
                     if summary_response.message.get("tool_calls") or not summary_text:
-                        emit("context_revision", status="failed", pre_messages=pre_messages,
-                             summary_request=summary_request, summary_response=summary_response.raw_response,
-                             post_messages=pre_messages, error="invalid compaction response",
-                             trigger_source="api_usage",
-                             trigger_input_tokens=compaction_trigger_input_tokens,
-                             trigger_threshold_tokens=config.context.compact_trigger_tokens)
+                        emit(
+                            "context_revision", status="failed", pre_messages=pre_messages,
+                            summary_request=summary_request, summary_response=summary_response.raw_response,
+                            post_messages=pre_messages, error="invalid compaction response",
+                            trigger_source="api_usage", trigger_input_tokens=trigger_tokens,
+                            trigger_threshold_tokens=config.context.compact_trigger_tokens,
+                        )
                     else:
                         messages = context.apply_summary(pre_messages, recent, summary_text)
                         revision += 1
-                        emit("context_revision", status="ok", pre_messages=pre_messages,
-                             summary_request=summary_request, summary_response=summary_response.raw_response,
-                             post_messages=messages, revision=revision,
-                             trigger_source="api_usage",
-                             trigger_input_tokens=compaction_trigger_input_tokens,
-                             trigger_threshold_tokens=config.context.compact_trigger_tokens)
+                        emit(
+                            "context_revision", status="ok", pre_messages=pre_messages,
+                            summary_request=summary_request, summary_response=summary_response.raw_response,
+                            post_messages=messages, revision=revision, trigger_source="api_usage",
+                            trigger_input_tokens=trigger_tokens,
+                            trigger_threshold_tokens=config.context.compact_trigger_tokens,
+                        )
 
             force_finalize = turns == config.max_turns - 1 or tool_count >= config.max_tool_calls
+            canonical_before = deepcopy(messages)
             if force_finalize:
                 finalization_message = {"role": "user", "content": FINALIZATION_PROMPT}
                 messages.append(finalization_message)
+                canonical_before = deepcopy(messages)
                 emit(
                     "finalization_started",
                     reason="turn_budget" if turns == config.max_turns - 1 else "tool_budget",
-                    message=finalization_message,
-                    turns_used=turns,
-                    tool_calls_used=tool_count,
+                    message=finalization_message, turns_used=turns, tool_calls_used=tool_count,
                 )
+                response, call_event = request_model(
+                    _request_payload(config, messages, [], "none", False), kind="agent",
+                )
+                final_content = response.message.get("content")
+                final_calls = response.message.get("tool_calls") or []
+                final_accepted = not (
+                    config.native_fc_only and not final_calls and isinstance(final_content, str)
+                    and _FALLBACK_PATTERN.search(final_content)
+                )
+                emit(
+                    "llm_call", **call_event, accepted=final_accepted, canonical_messages=canonical_before,
+                    transient_messages=[], training_eligible=True, quality_warning=False,
+                )
+            else:
+                plan = policy.prepare_turn(snapshot())
+                emit("policy_turn_planned", audit=plan.audit, max_candidates=plan.max_candidates)
+                if plan.force_fallback:
+                    resolution = CandidateResolution(None, fallback=True, audit={"reason": plan.fallback_reason})
+                    fallback_audit = policy.activate_fallback(snapshot(), resolution)
+                    emit("guidance_fallback", reason=plan.fallback_reason, audit=fallback_audit)
+                    plan = TurnPlan()
 
-            request_payload: dict[str, Any] = {
-                "model": config.model,
-                "messages": deepcopy(messages),
-                "tools": [] if force_finalize else tools.schemas(),
-                "tool_choice": "none" if force_finalize else config.tool_choice,
-                "temperature": config.temperature,
-                "top_p": config.top_p,
-                "max_tokens": config.max_output_tokens,
-                "parallel_tool_calls": False if force_finalize else config.parallel_tool_calls,
-                **deepcopy(config.extra_body),
-            }
-            if force_finalize:
-                # Provider-specific extra_body fields must not be able to undo
-                # the runtime's final-turn safety boundary.
-                request_payload.update(tools=[], tool_choice="none", parallel_tool_calls=False)
-            response = call_model(request_payload, kind="agent")
+                candidates: list[tuple[ProviderResponse, dict[str, Any], CandidateAssessment, list[dict[str, Any]]]] = []
+                selected_index: int | None = None
+                for candidate_attempt in range(1, plan.max_candidates + 1):
+                    transient = deepcopy(plan.transient_messages)
+                    if candidate_attempt > 1:
+                        transient.extend(deepcopy(plan.retry_transient_messages))
+                    request_messages = deepcopy(messages) + transient
+                    request_tools = deepcopy(plan.tools_override) if plan.tools_override is not None else tools.schemas()
+                    request_tool_choice = plan.tool_choice_override or config.tool_choice
+                    request_parallel = plan.parallel_tool_calls_override if plan.parallel_tool_calls_override is not None else config.parallel_tool_calls
+                    response, call_event = request_model(
+                        _request_payload(config, request_messages, request_tools, request_tool_choice, request_parallel),
+                        kind="agent", candidate_attempt=candidate_attempt,
+                    )
+                    assessment = policy.assess_candidate(snapshot(), plan, deepcopy(response.message), candidate_attempt)
+                    calls = response.message.get("tool_calls") or []
+                    content = response.message.get("content")
+                    if config.native_fc_only and not calls and isinstance(content, str) and _FALLBACK_PATTERN.search(content):
+                        assessment = CandidateAssessment(
+                            safe=False, training_eligible=False, accept_immediately=False,
+                            quality_score=assessment.quality_score, quality_warning=True,
+                            audit={**assessment.audit, "runtime_rejection": "text_or_xml_tool_fallback"},
+                        )
+                    candidates.append((response, call_event, assessment, transient))
+                    if assessment.accept_immediately:
+                        selected_index = len(candidates) - 1
+                        break
+
+                resolution = CandidateResolution(selected_index) if selected_index is not None else policy.resolve_candidates([row[2] for row in candidates])
+                if resolution.fallback:
+                    for _, event, assessment, transient in candidates:
+                        emit(
+                            "llm_call", **event, accepted=False, canonical_messages=canonical_before,
+                            transient_messages=transient, training_eligible=False,
+                            quality_warning=assessment.quality_warning, candidate_assessment=assessment.audit,
+                            turn_plan_audit=plan.audit,
+                        )
+                    fallback_audit = policy.activate_fallback(snapshot(), resolution)
+                    emit("guidance_fallback", audit=fallback_audit, resolution=resolution.audit)
+                    response, call_event = request_model(
+                        _request_payload(config, messages, tools.schemas(), config.tool_choice, config.parallel_tool_calls),
+                        kind="agent", candidate_attempt=0,
+                    )
+                    baseline_content = response.message.get("content")
+                    baseline_calls = response.message.get("tool_calls") or []
+                    baseline_accepted = not (
+                        config.native_fc_only and not baseline_calls and isinstance(baseline_content, str)
+                        and _FALLBACK_PATTERN.search(baseline_content)
+                    )
+                    emit(
+                        "llm_call", **call_event, accepted=baseline_accepted, canonical_messages=canonical_before,
+                        transient_messages=[], training_eligible=True, quality_warning=False,
+                        fallback_baseline=True, turn_plan_audit=plan.audit,
+                    )
+                else:
+                    if resolution.selected_index is None or not 0 <= resolution.selected_index < len(candidates):
+                        raise ValueError("policy returned an invalid candidate selection")
+                    response = candidates[resolution.selected_index][0]
+                    for index, (_, event, assessment, transient) in enumerate(candidates):
+                        accepted = index == resolution.selected_index and assessment.safe
+                        emit(
+                            "llm_call", **event, accepted=accepted, canonical_messages=canonical_before,
+                            transient_messages=transient,
+                            training_eligible=assessment.training_eligible if accepted else False,
+                            quality_warning=assessment.quality_warning,
+                            candidate_assessment=assessment.audit,
+                            candidate_resolution=resolution.audit if accepted else {},
+                            turn_plan_audit=plan.audit,
+                        )
+
             turns += 1
             assistant = deepcopy(response.message)
             calls = assistant.get("tool_calls") or []
             content = assistant.get("content")
-
             if config.native_fc_only and not calls and isinstance(content, str) and _FALLBACK_PATTERN.search(content):
-                # Preserve the rejected reply but never reinterpret it as a call.
                 messages.append(assistant)
                 emit("native_fc_rejected", reason="text_or_xml_tool_fallback", response=assistant)
                 return finish(EpisodeStatus.REJECTED, None, "non-native tool-call fallback detected")
-
             if force_finalize and calls:
                 messages.append(assistant)
                 emit("finalization_failed", reason="tool_calls_returned", response=assistant)
                 return finish(EpisodeStatus.FAILED, None, "provider returned tool calls during forced finalization")
-
             if force_finalize and not str(content or "").strip():
                 messages.append(assistant)
                 emit("finalization_failed", reason="empty_response", response=assistant)
                 return finish(EpisodeStatus.FAILED, None, "provider returned an empty forced final answer")
-
             if not calls:
                 messages.append(assistant)
                 return finish(EpisodeStatus.SUCCEEDED, str(content or ""))
@@ -297,13 +402,30 @@ def run_episode(
                     result_content = json.dumps({"error": tool_error}, ensure_ascii=False, separators=(",", ":"))
                 tool_message = {"role": "tool", "tool_call_id": call_id, "content": result_content}
                 messages.append(tool_message)
-                emit("tool_finished", tool_call_id=call_id, tool_name=name, status="error" if tool_error else "ok",
-                     result=result_content, message=tool_message, error=tool_error)
+                emit(
+                    "tool_finished", tool_call_id=call_id, tool_name=name,
+                    status="error" if tool_error else "ok", result=result_content,
+                    message=tool_message, error=tool_error,
+                )
 
         emit("budget_exhausted", budget="turns", limit=config.max_turns)
         return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "turn budget exhausted")
     except Exception as exc:
         return finish(EpisodeStatus.FAILED, None, f"{type(exc).__name__}: {exc}")
+
+
+def _request_payload(
+    config: RuntimeConfig, messages: list[dict[str, Any]], tools: list[dict[str, Any]],
+    tool_choice: str, parallel_tool_calls: bool,
+) -> dict[str, Any]:
+    payload = {
+        "model": config.model, "messages": deepcopy(messages), "tools": deepcopy(tools),
+        "tool_choice": tool_choice, "temperature": config.temperature, "top_p": config.top_p,
+        "max_tokens": config.max_output_tokens, "parallel_tool_calls": parallel_tool_calls,
+        **deepcopy(config.extra_body),
+    }
+    payload.update(tools=deepcopy(tools), tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls)
+    return payload
 
 
 def _remaining_time(started: float, config: RuntimeConfig) -> float:

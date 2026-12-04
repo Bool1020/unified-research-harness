@@ -3,10 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from unified_harness.runtime.config import RuntimeConfig
 from unified_harness.runtime.model_adapter import ModelProvider
+from unified_harness.runtime.policy import EpisodePolicy
 from unified_harness.runtime.react_runtime import run_episode
 from unified_harness.runtime.recorder import EventRecorder
 from unified_harness.runtime.tool_registry import ToolRegistry
@@ -70,6 +71,7 @@ def evaluate(
     recorder: EventRecorder,
     provider: ModelProvider,
     expected_config_hash: str | None = None,
+    policy_factory: Callable[[EpisodeInput], EpisodePolicy] | None = None,
 ) -> EvaluationReport:
     if expected_config_hash is not None and expected_config_hash != config.config_hash:
         raise ValueError("benchmark and production RuntimeConfig hashes differ")
@@ -77,7 +79,8 @@ def evaluate(
     succeeded = 0
     score_total = 0.0
     for record in records:
-        result = run_episode(record.episode, config, tools, recorder, provider)
+        policy = policy_factory(record.episode) if policy_factory else None
+        result = run_episode(record.episode, config, tools, recorder, provider, policy)
         if result.runtime_config_hash != config.config_hash:
             raise RuntimeError("runtime returned a different config hash")
         judgment = adapter.judge(result, record.reference)

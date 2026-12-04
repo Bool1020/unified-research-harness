@@ -18,7 +18,7 @@ runtime:
   runtime_version: 0.3.0-gpt-responses
   extra_body:
     reasoning:
-      effort: medium
+      effort: high
       summary: auto
       context: all_turns
     store: false

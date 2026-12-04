@@ -87,6 +87,7 @@ class Manifest:
             connection.execute("COMMIT")
             metadata = json.loads(row["metadata_json"])
             metadata["rollout_id"] = row["rollout_id"]
+            metadata["sample_id"] = row["sample_id"]
             return ManifestJob(
                 sample_id=row["sample_id"], rollout_id=row["rollout_id"], config_hash=row["config_hash"],
                 episode=EpisodeInput(id=f"{row['sample_id']}:{row['rollout_id']}", query=row["query"], metadata=metadata),

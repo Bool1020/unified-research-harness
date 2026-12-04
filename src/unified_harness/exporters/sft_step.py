@@ -28,8 +28,22 @@ def export_step_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str, An
             "runtime_config_hash": config_hash,
             "context_revision": event.get("context_revision", 0),
             "messages": deepcopy(request["messages"]),
+            "canonical_messages": deepcopy(event.get("canonical_messages", request["messages"])),
+            "transient_messages": deepcopy(event.get("transient_messages") or []),
             "tools": deepcopy(request["tools"]),
             "tool_choice": request.get("tool_choice", "auto"),
             "assistant": deepcopy(event["response"]),
+            "experiment_method": event.get("experiment_method"),
+            "experiment_config_hash": event.get("experiment_config_hash"),
+            "teacher_artifact_hash": event.get("teacher_artifact_hash"),
+            "candidate_attempt": event.get("candidate_attempt"),
+            "training_eligible": bool(event.get("training_eligible", True)),
+            "quality_warning": bool(event.get("quality_warning", False)),
+            "guidance_audit": {
+                "candidate_assessment": deepcopy(event.get("candidate_assessment") or {}),
+                "candidate_resolution": deepcopy(event.get("candidate_resolution") or {}),
+                "turn_plan": deepcopy(event.get("turn_plan_audit") or {}),
+                "fallback_baseline": bool(event.get("fallback_baseline", False)),
+            },
         })
     return samples, None

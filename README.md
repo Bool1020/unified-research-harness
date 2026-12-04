@@ -19,6 +19,7 @@ The runtime retains the core behavior of [`InternScience/ResearchHarness@72e8a44
 - Parallel workers, deterministic sharding, multiple rollouts, and SQLite-backed resume.
 - A reserved final turn that disables tools and converts collected evidence into an answer.
 - Classified provider retries for network failures, timeouts, rate limits, and transient server errors.
+- Optional, runtime-independent experiment policies for reasoning-free teacher-prefix continuation (group 2) and guarded evidence-funnel guidance (group 3).
 
 ## Requirements
 
@@ -95,7 +96,7 @@ For GPT reasoning models, copy `configs/runtime.gpt.example.yaml` and set `OPENA
 api_protocol: responses
 extra_body:
   reasoning:
-    effort: medium
+    effort: high
     summary: auto
     context: all_turns
   store: false
@@ -235,6 +236,47 @@ python scripts/produce.py queries.jsonl \
 
 The SQLite manifest provides atomic claims and resume after interruption. For distributed preprocessing, use `--shard-index` and `--shard-count`; samples are assigned deterministically from their IDs.
 
+## Run experiment groups 2 and 3
+
+Both groups use the same ReAct runtime, tools, provider retry logic, budgets, event schema, and exporters as the baseline. Guidance is an optional policy passed into the runtime; the runtime package does not import the guidance package. Omitting `--experiment-config` therefore preserves the original baseline behavior.
+
+First run the GPT teacher with the Responses configuration and save canonical events. Then build one shared artifact per sample:
+
+```bash
+python scripts/build_teacher_prefix.py runs/gpt-teacher-events.jsonl \
+  --output-dir artifacts/teacher \
+  --expected-effort high \
+  --tool-registry-version v3
+```
+
+The builder copies only the leading complete assistant/tool rounds before the first reasoning boundary. Plaintext `reasoning_content`, a Responses `reasoning` item, `encrypted_content`, or nonzero `usage.reasoning_tokens` all establish the boundary. The boundary round itself is never copied, and tool calls/results must pair exactly by `call_id`.
+
+Group 2 continues independently from that shared prefix:
+
+```bash
+python scripts/evaluate.py browsecomp benchmarks/browsecomp_smoke.jsonl \
+  --config configs/runtime.smoke.yaml \
+  --tools-config configs/tools.yaml \
+  --experiment-config configs/experiment.teacher-prefix-only.yaml \
+  --events runs/group2-events.jsonl \
+  --output runs/group2-report.json
+```
+
+Group 3 uses the same prefix, plus an answer-blind evidence-funnel controller and a pre-tool autonomy guard:
+
+```bash
+python scripts/evaluate.py browsecomp benchmarks/browsecomp_smoke.jsonl \
+  --config configs/runtime.smoke.yaml \
+  --tools-config configs/tools.yaml \
+  --experiment-config configs/experiment.prefix-funnel.yaml \
+  --events runs/group3-events.jsonl \
+  --output runs/group3-report.json
+```
+
+Edit only the controller/guard model settings and environment-variable names in `configs/experiment.prefix-funnel.yaml`; keep keys in `.env`. Each guided turn tries at most three candidates. Tools run only for the selected candidate. A safe but sub-threshold candidate is retained with `training_eligible=false`; if all candidates are unsafe or overly dependent, that episode permanently falls back to the same executor baseline from the current turn onward.
+
+Copied teacher rounds count against `max_turns` and copied calls count against `max_tool_calls`. Reserve one final synthesis turn when choosing budgets—for example, 30 total search rounds require `max_turns: 31`.
+
 ## Validate and export trajectories
 
 Validate event ordering, tool-call pairing, reasoning preservation, terminal state, and truncation:
@@ -252,8 +294,11 @@ python scripts/export_sft.py runs/events.jsonl --output-dir exports
 Outputs:
 
 - `sft_step.jsonl`: one sample per accepted agent call using the canonical captured request.
+- `sft_step_eligible.jsonl`: the subset approved for training by the group-3 guard.
 - `sft_episode.jsonl`: complete successful histories without context revision.
 - `rejected.jsonl`: excluded trajectories with explicit reason codes.
+
+Guided step rows retain both the exact reminder-conditioned `messages` and separate `canonical_messages` / `transient_messages`. Episode rows keep canonical history plus `guided_turns` with exact per-turn requests, guard decisions, candidate attempts, warnings, and fallback state. This prevents temporary control messages from leaking into the canonical conversation while keeping replay and audit data available.
 
 Step export is recommended for long runs because it remains faithful across context compaction boundaries.
 
@@ -289,7 +334,8 @@ src/unified_harness/
   benchmarks/            Dataset adapters and judges
   exporters/             Validation and SFT export
   production/            Batch runner and resumable manifest
-  runtime/               ReAct loop, providers, recording, compaction
+  runtime/               ReAct loop, generic policy interface, providers, recording, compaction
+  guidance/              Teacher-prefix artifacts and optional group-2/group-3 policies
   tools/                 Search, webpage visit, Python execution
 tests/                   Unit and golden-path tests
 ```

@@ -69,6 +69,10 @@ def validate_episode(events: list[dict[str, Any]]) -> ValidationResult:
             if event.get("accepted") and not isinstance(response, dict):
                 reject("MALFORMED_LLM_CALL", "accepted call has no canonical response")
                 continue
+            # Rejected guided candidates are preserved for audit, but their
+            # proposed tool calls were deliberately never executed.
+            if not event.get("accepted"):
+                continue
             if not isinstance(response, dict):
                 continue
             content = response.get("content")

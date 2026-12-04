@@ -9,6 +9,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from unified_harness.benchmarks import BrowseCompAdapter, DeepSearchQAAdapter, WideSearchAdapter, evaluate
+from unified_harness.guidance import ExperimentConfig, ExperimentPolicyFactory
 from unified_harness.runtime import JsonlEventRecorder, RuntimeConfig, provider_for_config
 from unified_harness.tools import tools_from_yaml
 
@@ -23,6 +24,7 @@ def main() -> int:
     parser.add_argument("dataset")
     parser.add_argument("--config", default="configs/runtime.yaml")
     parser.add_argument("--tools-config", default="configs/tools.yaml")
+    parser.add_argument("--experiment-config", help="Optional group-2/group-3 experiment YAML.")
     parser.add_argument("--events", default="runs/evaluation-events.jsonl")
     parser.add_argument("--output", default="runs/evaluation-report.json")
     parser.add_argument("--production-config-hash")
@@ -32,6 +34,8 @@ def main() -> int:
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
     config = RuntimeConfig.from_yaml(args.config)
+    experiment = ExperimentConfig.from_yaml(args.experiment_config) if args.experiment_config else None
+    policy_factory = ExperimentPolicyFactory(experiment) if experiment else None
     adapter = ADAPTERS[args.benchmark]()
     records = adapter.load(args.dataset)
     if args.sample_id is not None:
@@ -43,6 +47,7 @@ def main() -> int:
         recorder=JsonlEventRecorder(args.events),
         provider=provider_for_config(config),
         expected_config_hash=args.production_config_hash,
+        policy_factory=policy_factory,
     )
     destination = Path(args.output)
     destination.parent.mkdir(parents=True, exist_ok=True)

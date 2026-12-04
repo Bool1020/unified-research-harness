@@ -1,0 +1,5 @@
+experiment:
+  method: teacher_prefix_only
+  artifact_root: ../artifacts/teacher
+  expected_effort: high
+  tool_registry_version: v3
