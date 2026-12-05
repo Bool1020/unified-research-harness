@@ -319,10 +319,10 @@ Every event contains an episode ID, monotonic sequence number, context revision,
 Compaction is triggered only when the preceding provider response reports:
 
 ```text
-usage.input_tokens >= context.compact_trigger_tokens
+usage.input_tokens + usage.output_tokens >= context.compact_trigger_tokens
 ```
 
-The runtime summarizes older complete turn groups, retains the original system/user messages and recent messages, and records the full pre/post revision. Character counting is not used. Because the trigger uses actual usage, a newly appended large tool result cannot be anticipated until the provider has processed a context containing it.
+The runtime summarizes older complete turn groups, retains the original system/user messages and recent messages, and records the full pre/post revision. Character counting and tool-result token estimation are not used. `output_tokens` includes provider-reported reasoning tokens where applicable, so the trigger remains based entirely on API usage. Newly appended tool results are assumed to fit inside the configured safety margin until a provider reports them as part of the next request's `input_tokens`.
 
 ## Repository layout
 

@@ -87,6 +87,10 @@ def test_compaction_records_real_summary_boundary():
     revision = next(e for e in recorder.events if e["event_type"] == "context_revision" and e["status"] == "ok")
     assert revision["summary_request"] == provider.requests[2]
     assert revision["pre_messages"] != revision["post_messages"]
+    assert revision["trigger_source"] == "api_usage_input_plus_output"
+    assert revision["trigger_measured_tokens"] == (
+        revision["trigger_input_tokens"] + revision["trigger_output_tokens"]
+    )
     assert result.context_revision == 1
 
 

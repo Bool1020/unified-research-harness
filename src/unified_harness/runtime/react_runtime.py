@@ -107,6 +107,7 @@ def run_episode(
     seen_tool_ids: set[str] = set()
     context = ContextManager(config.context)
     last_input_tokens: int | None = None
+    last_output_tokens: int | None = None
 
     def emit(event_type: str, **data: Any) -> None:
         nonlocal sequence
@@ -118,10 +119,11 @@ def run_episode(
         ))
 
     def add_usage(call_usage: dict[str, int]) -> None:
-        nonlocal last_input_tokens
+        nonlocal last_input_tokens, last_output_tokens
         for key in usage:
             usage[key] += int(call_usage.get(key, 0) or 0)
         last_input_tokens = int(call_usage.get("input_tokens", 0) or 0)
+        last_output_tokens = int(call_usage.get("output_tokens", 0) or 0)
 
     def request_model(
         request_payload: dict[str, Any], *, kind: str, candidate_attempt: int | None = None,
@@ -217,8 +219,10 @@ def run_episode(
                 emit("budget_exhausted", budget="tokens", limit=config.max_total_tokens)
                 return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "token budget exhausted")
 
-            if context.should_compact(last_input_tokens):
-                trigger_tokens = last_input_tokens
+            if context.should_compact(last_input_tokens, last_output_tokens):
+                trigger_input_tokens = last_input_tokens
+                trigger_output_tokens = last_output_tokens
+                trigger_measured_tokens = int(trigger_input_tokens or 0) + int(trigger_output_tokens or 0)
                 try:
                     summary_request, recent = context.build_summary_request(messages, config.model)
                 except ValueError:
@@ -232,7 +236,10 @@ def run_episode(
                             "context_revision", status="failed", pre_messages=pre_messages,
                             summary_request=summary_request, summary_response=summary_response.raw_response,
                             post_messages=pre_messages, error="invalid compaction response",
-                            trigger_source="api_usage", trigger_input_tokens=trigger_tokens,
+                            trigger_source="api_usage_input_plus_output",
+                            trigger_input_tokens=trigger_input_tokens,
+                            trigger_output_tokens=trigger_output_tokens,
+                            trigger_measured_tokens=trigger_measured_tokens,
                             trigger_threshold_tokens=config.context.compact_trigger_tokens,
                         )
                     else:
@@ -241,8 +248,11 @@ def run_episode(
                         emit(
                             "context_revision", status="ok", pre_messages=pre_messages,
                             summary_request=summary_request, summary_response=summary_response.raw_response,
-                            post_messages=messages, revision=revision, trigger_source="api_usage",
-                            trigger_input_tokens=trigger_tokens,
+                            post_messages=messages, revision=revision,
+                            trigger_source="api_usage_input_plus_output",
+                            trigger_input_tokens=trigger_input_tokens,
+                            trigger_output_tokens=trigger_output_tokens,
+                            trigger_measured_tokens=trigger_measured_tokens,
                             trigger_threshold_tokens=config.context.compact_trigger_tokens,
                         )
 

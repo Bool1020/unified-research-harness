@@ -16,9 +16,16 @@ class ContextManager:
     def __init__(self, policy: ContextPolicy) -> None:
         self.policy = policy
 
-    def should_compact(self, last_input_tokens: int | None = None) -> bool:
-        """Trigger only from provider-reported usage, never character estimates."""
-        return last_input_tokens is not None and last_input_tokens >= self.policy.compact_trigger_tokens
+    def should_compact(
+        self,
+        last_input_tokens: int | None = None,
+        last_output_tokens: int | None = None,
+    ) -> bool:
+        """Trigger from provider-reported input plus output, never character estimates."""
+        if last_input_tokens is None:
+            return False
+        measured_tokens = last_input_tokens + int(last_output_tokens or 0)
+        return measured_tokens >= self.policy.compact_trigger_tokens
 
     def build_summary_request(self, messages: list[dict[str, Any]], model: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         if len(messages) <= 2 + self.policy.recent_messages:
