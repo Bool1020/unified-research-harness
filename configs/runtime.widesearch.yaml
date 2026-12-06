@@ -12,6 +12,7 @@ runtime:
   max_turns: 24
   max_tool_calls: 64
   time_budget_seconds: 1800
+  finalization_reserve_seconds: 120
   model_timeout_seconds: 180
   tool_timeout_seconds: 90
   native_fc_only: true
@@ -27,3 +28,7 @@ runtime:
     max_attempts: 6
     initial_backoff_seconds: 1.0
     max_backoff_seconds: 16.0
+  tool_retry:
+    max_attempts: 3
+    initial_backoff_seconds: 0.5
+    max_backoff_seconds: 8.0
