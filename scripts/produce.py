@@ -21,11 +21,24 @@ def main() -> int:
     parser.add_argument("--experiment-config", help="Optional group-2/group-3 experiment YAML.")
     parser.add_argument("--events", default="runs/events.jsonl")
     parser.add_argument("--manifest", default="runs/manifest.sqlite3")
-    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--samples-output", help="Optional incremental JSONL written as each trajectory finishes.")
+    parser.add_argument(
+        "--workers",
+        "--sample-workers",
+        dest="workers",
+        type=int,
+        default=1,
+        help="Concurrent worker threads for trajectory production.",
+    )
+    parser.add_argument("--judge-workers", type=int, default=1, help="Concurrent consumer threads when judging hook is attached.")
     parser.add_argument("--rollouts", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--shard-count", type=int, default=1)
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be positive")
+    if args.judge_workers < 1:
+        parser.error("--judge-workers must be positive")
 
     config = RuntimeConfig.from_yaml(args.config)
     experiment = ExperimentConfig.from_yaml(args.experiment_config) if args.experiment_config else None
@@ -39,6 +52,8 @@ def main() -> int:
         workers=args.workers,
         policy_factory=policy_factory,
         run_config_hash=combined_run_hash(config.config_hash, policy_factory.config_hash if policy_factory else None),
+        samples_output=args.samples_output,
+        judge_workers=args.judge_workers,
     )
     queries = load_queries(args.input, shard_index=args.shard_index, shard_count=args.shard_count)
     print(json.dumps(runner.run(queries, rollouts=args.rollouts), ensure_ascii=False))

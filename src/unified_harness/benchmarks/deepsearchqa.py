@@ -21,6 +21,10 @@ class DeepSearchQAAdapter:
             answer = first_field(row, ("answer", "answers", "reference", "gold"))
             metadata = {"benchmark": self.name, **(row.get("metadata") or {})}
             metadata["benchmark_protocol"] = "raw-problem-no-answer-type"
+            metadata.setdefault("raw_query", query)
+            # 仅在 metadata 中记录 answer_type 供官方语义 Judge 使用，绝不改写原始提问文本
+            if "answer_type" in row and row["answer_type"]:
+                metadata["answer_type"] = row["answer_type"]
             yield BenchmarkRecord(EpisodeInput(sample_id, query, metadata), answer)
 
     def judge(self, result: EpisodeResult, reference: Any) -> dict[str, Any]:

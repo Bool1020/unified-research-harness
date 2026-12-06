@@ -45,6 +45,8 @@ class Manifest:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         connection.row_factory = sqlite3.Row
+        # 高并发多 worker 抢占任务时设置 SQLite 忙等待超时，减少锁冲突异常
+        connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
     def seed(self, episodes: Iterable[EpisodeInput], config_hash: str, *, rollouts: int = 1) -> None:
