@@ -429,12 +429,18 @@ def _request_payload(
     tool_choice: str, parallel_tool_calls: bool,
 ) -> dict[str, Any]:
     payload = {
-        "model": config.model, "messages": deepcopy(messages), "tools": deepcopy(tools),
-        "tool_choice": tool_choice, "temperature": config.temperature, "top_p": config.top_p,
-        "max_tokens": config.max_output_tokens, "parallel_tool_calls": parallel_tool_calls,
+        "model": config.model, "messages": deepcopy(messages),
+        "temperature": config.temperature, "top_p": config.top_p,
+        "max_tokens": config.max_output_tokens,
         **deepcopy(config.extra_body),
     }
-    payload.update(tools=deepcopy(tools), tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls)
+    if tools:
+        payload.update(tools=deepcopy(tools), tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls)
+    else:
+        # 无工具请求直接省略工具相关字段，避免触发 OpenAI/vLLM 的空 tools 参数校验 400
+        payload.pop("tools", None)
+        payload.pop("tool_choice", None)
+        payload.pop("parallel_tool_calls", None)
     return payload
 
 

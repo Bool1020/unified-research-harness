@@ -55,11 +55,10 @@ class ContextManager:
                 ),
             },
         ]
+        # 上下文压缩无需工具，省略 tools/tool_choice/parallel_tool_calls 以兼容 OpenAI/vLLM 校验
         request = {
             "model": model,
             "messages": request_messages,
-            "tools": [],
-            "tool_choice": "none",
             "temperature": 0.0,
             "max_tokens": self.policy.summary_max_tokens,
         }

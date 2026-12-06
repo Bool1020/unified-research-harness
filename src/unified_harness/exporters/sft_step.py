@@ -22,6 +22,7 @@ def export_step_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str, An
         if event.get("event_type") != "llm_call" or event.get("call_kind") != "agent" or not event.get("accepted"):
             continue
         request = event["request"]
+        request_tools = request.get("tools") or []
         samples.append({
             "id": f"{episode_id}:step:{event['sequence']}",
             "episode_id": episode_id,
@@ -30,8 +31,8 @@ def export_step_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str, An
             "messages": deepcopy(request["messages"]),
             "canonical_messages": deepcopy(event.get("canonical_messages", request["messages"])),
             "transient_messages": deepcopy(event.get("transient_messages") or []),
-            "tools": deepcopy(request["tools"]),
-            "tool_choice": request.get("tool_choice", "auto"),
+            "tools": deepcopy(request_tools),
+            "tool_choice": request.get("tool_choice", "none" if not request_tools else "auto"),
             "assistant": deepcopy(event["response"]),
             "experiment_method": event.get("experiment_method"),
             "experiment_config_hash": event.get("experiment_config_hash"),

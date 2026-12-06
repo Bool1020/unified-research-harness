@@ -57,8 +57,13 @@ def test_episode_export_preserves_runtime_finalization_message():
     )
 
     episodes, rejected = export_episode_samples(recorder.events)
+    steps, step_rejected = export_step_samples(recorder.events)
 
     assert rejected is None
+    assert step_rejected is None
+    assert len(steps) == 2
+    assert steps[1]["tools"] == []
+    assert steps[1]["tool_choice"] == "none"
     assert [message["role"] for message in episodes[0]["messages"]] == [
         "system", "user", "assistant", "tool", "user", "assistant"
     ]
