@@ -83,3 +83,17 @@ def test_http_status_controls_provider_retryability(monkeypatch, status_code, re
 
     assert caught.value.status_code == status_code
     assert caught.value.retryable is retryable
+
+
+def test_responses_request_omits_tool_fields_when_no_tools():
+    wire = to_responses_request({
+        "model": "gpt-test",
+        "messages": [{"role": "user", "content": "question"}],
+        "tools": [],
+        "tool_choice": "none",
+        "parallel_tool_calls": False,
+        "max_tokens": 100,
+    })
+    assert "tools" not in wire
+    assert "tool_choice" not in wire
+    assert "parallel_tool_calls" not in wire

@@ -136,12 +136,53 @@ def test_last_turn_disables_tools_and_forces_a_final_answer():
 
     assert result.status == EpisodeStatus.SUCCEEDED
     assert result.final_response == "grounded final"
-    assert provider.requests[1]["tools"] == []
-    assert provider.requests[1]["tool_choice"] == "none"
-    assert provider.requests[1]["parallel_tool_calls"] is False
+    assert "tools" not in provider.requests[1]
+    assert "tool_choice" not in provider.requests[1]
+    assert "parallel_tool_calls" not in provider.requests[1]
     assert provider.requests[1]["messages"][-1] == {"role": "user", "content": FINALIZATION_PROMPT}
     assert any(event["event_type"] == "finalization_started" for event in recorder.events)
     assert not any(event["event_type"] == "budget_exhausted" for event in recorder.events)
+
+
+def test_compaction_and_empty_tool_registry_omit_tool_fields():
+    def call(identifier):
+        return {"id": identifier, "type": "function", "function": {"name": "echo", "arguments": '{"value":"x"}'}}
+
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": [call("a")]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": None, "tool_calls": [call("b")]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "memory", "tool_calls": []}),
+        raw_response({"role": "assistant", "content": "done", "tool_calls": []}),
+    ])
+    policy = ContextPolicy(max_input_tokens=100, compact_trigger_tokens=1, recent_messages=1, summary_max_tokens=20)
+    registry = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: value)])
+    recorder = MemoryEventRecorder()
+    result = run_episode(
+        EpisodeInput("compact-vllm", "q"),
+        config(context=policy, extra_body={"tool_choice": "auto", "parallel_tool_calls": True}),
+        registry,
+        recorder,
+        provider,
+    )
+    assert result.status == EpisodeStatus.SUCCEEDED
+    summary_req = provider.requests[2]
+    assert "tools" not in summary_req
+    assert "tool_choice" not in summary_req
+    assert "parallel_tool_calls" not in summary_req
+
+    # 空 ToolRegistry 与 extra_body 中混入的工具字段也应一并省略
+    no_tool_provider = FakeProvider([raw_response({"role": "assistant", "content": "plain"})])
+    no_tool_result = run_episode(
+        EpisodeInput("no-tools", "q"),
+        config(extra_body={"tools": [], "tool_choice": "none", "parallel_tool_calls": False}),
+        ToolRegistry(),
+        MemoryEventRecorder(),
+        no_tool_provider,
+    )
+    assert no_tool_result.status == EpisodeStatus.SUCCEEDED
+    assert "tools" not in no_tool_provider.requests[0]
+    assert "tool_choice" not in no_tool_provider.requests[0]
+    assert "parallel_tool_calls" not in no_tool_provider.requests[0]
 
 
 def test_provider_tool_call_during_forced_finalization_fails_explicitly():

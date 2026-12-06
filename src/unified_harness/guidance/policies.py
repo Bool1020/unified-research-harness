@@ -74,12 +74,17 @@ def _json_content(message: dict[str, Any]) -> dict[str, Any]:
 
 
 def _guidance_request(config: GuidanceCallConfig, prompt: str) -> dict[str, Any]:
-    return {
+    # 引导/审校请求不调用工具，直接省略工具相关字段以兼容 vLLM 参数校验
+    payload = {
         "model": config.model,
         "messages": [{"role": "system", "content": "Return only strict JSON."}, {"role": "user", "content": prompt}],
-        "tools": [], "tool_choice": "none", "temperature": config.temperature,
+        "temperature": config.temperature,
         "max_tokens": config.max_output_tokens, **deepcopy(config.extra_body),
     }
+    payload.pop("tools", None)
+    payload.pop("tool_choice", None)
+    payload.pop("parallel_tool_calls", None)
+    return payload
 
 
 def _call(provider: ModelProvider, config: GuidanceCallConfig, prompt: str) -> dict[str, Any]:
