@@ -7,6 +7,7 @@ import csv
 import json
 import re
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -102,13 +103,37 @@ class JudgeAccounting:
     total_tokens: int = 0
     reasoning_tokens: int = 0
     traces: list[dict[str, Any]] = field(default_factory=list)
+    # 并发 Judge 场景下用锁保护计数与 trace 写入，避免多线程竞争丢数据
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+
+    def record_call(self) -> None:
+        with self._lock:
+            self.calls += 1
+
+    def record_retry(self) -> None:
+        with self._lock:
+            self.retries += 1
 
     def add_usage(self, usage: dict[str, int]) -> None:
-        for key in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens"):
-            setattr(self, key, getattr(self, key) + int(usage.get(key, 0) or 0))
+        with self._lock:
+            for key in ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens"):
+                setattr(self, key, getattr(self, key) + int(usage.get(key, 0) or 0))
+
+    def append_trace(self, trace: dict[str, Any]) -> None:
+        with self._lock:
+            self.traces.append(trace)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        with self._lock:
+            return {
+                "calls": self.calls,
+                "retries": self.retries,
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
+                "traces": list(self.traces),
+            }
 
 
 PRIMARY_KEY_PROMPT = """Your task is to align two vocabularies. The inputs are the vocabulary to be aligned and the reference vocabulary respectively. Note that you need to perform semantic alignment (not positional alignment). If two strings are exactly the same, they must correspond to each other. These two strings are supposed to represent the same entity, with differences only in the expression forms and formats.
@@ -195,13 +220,13 @@ class WideSearchJudgeClient:
         }
         prompt_hash = sha256(prompt.encode("utf-8")).hexdigest()
         for attempt in range(1, self.config.retry.max_attempts + 1):
-            self.accounting.calls += 1
+            self.accounting.record_call()
             try:
                 response = self.provider.complete(payload, timeout=self.config.timeout_seconds)
                 self.accounting.add_usage(response.usage)
                 content = str(response.message.get("content") or "")
                 parsed = _parse_markdown_json(content)
-                self.accounting.traces.append({
+                self.accounting.append_trace({
                     "kind": kind,
                     "attempt": attempt,
                     "prompt_sha256": prompt_hash,
@@ -215,7 +240,7 @@ class WideSearchJudgeClient:
                 retryable = exc.retryable if isinstance(exc, ProviderError) else isinstance(
                     exc, (TimeoutError, ConnectionError)
                 )
-                self.accounting.traces.append({
+                self.accounting.append_trace({
                     "kind": kind,
                     "attempt": attempt,
                     "prompt_sha256": prompt_hash,
@@ -225,7 +250,7 @@ class WideSearchJudgeClient:
                 })
                 if not retryable or attempt >= self.config.retry.max_attempts:
                     raise
-                self.accounting.retries += 1
+                self.accounting.record_retry()
                 delay = min(
                     self.config.retry.max_backoff_seconds,
                     self.config.retry.initial_backoff_seconds * (2 ** (attempt - 1)),

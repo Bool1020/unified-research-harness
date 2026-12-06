@@ -12,6 +12,7 @@ class WideSearchAdapter:
     name = "widesearch"
 
     def __init__(self, judge: Callable[[EpisodeResult, Any], dict[str, Any]] | None = None) -> None:
+        self._custom_judge = judge is not None
         self._judge = judge or ContainsJudge()
 
     def load(self, path: str | Path) -> Iterable[BenchmarkRecord]:
@@ -28,7 +29,8 @@ class WideSearchAdapter:
             yield BenchmarkRecord(EpisodeInput(sample_id, query, metadata), answer)
 
     def judge(self, result: EpisodeResult, reference: Any) -> dict[str, Any]:
-        if reference is None:
+        # 官方 WideSearch 的真值表存放在外部 gold_dir，仅在未配置自定义/官方 Judge 且无内联 reference 时返回 unscored
+        if reference is None and not self._custom_judge:
             return {
                 "score": 0.0,
                 "matched": False,
