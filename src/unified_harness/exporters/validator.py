@@ -64,8 +64,13 @@ def validate_episode(events: list[dict[str, Any]]) -> ValidationResult:
         if event.get("event_type") == "llm_call" and event.get("call_kind") == "agent":
             request = event.get("request")
             response = event.get("response")
-            if not isinstance(request, dict) or not isinstance(request.get("messages"), list) or not isinstance(request.get("tools"), list):
-                reject("MALFORMED_LLM_CALL", "request must preserve messages and tools")
+            # 无工具请求允许省略 tools 字段；若显式携带则必须为列表
+            if (
+                not isinstance(request, dict)
+                or not isinstance(request.get("messages"), list)
+                or ("tools" in request and not isinstance(request.get("tools"), list))
+            ):
+                reject("MALFORMED_LLM_CALL", "request must preserve messages and valid tools")
             if event.get("accepted") and not isinstance(response, dict):
                 reject("MALFORMED_LLM_CALL", "accepted call has no canonical response")
                 continue

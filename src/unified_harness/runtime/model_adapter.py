@@ -244,14 +244,19 @@ def to_responses_request(request_payload: dict[str, Any]) -> dict[str, Any]:
     """Convert the harness's canonical Chat-style boundary into /responses input."""
     payload = deepcopy(request_payload)
     messages = payload.pop("messages", [])
-    tools = payload.pop("tools", [])
+    tools = payload.pop("tools", None) or []
     max_tokens = payload.pop("max_tokens", None)
     # Reasoning models commonly reject these Chat defaults. Callers can still
     # opt in by putting them under Responses-specific provider code later.
     payload.pop("temperature", None)
     payload.pop("top_p", None)
     payload["input"] = _responses_input(messages)
-    payload["tools"] = _responses_tools(tools)
+    if tools:
+        payload["tools"] = _responses_tools(tools)
+    else:
+        # 无工具请求省略 tools/tool_choice/parallel_tool_calls，避免空工具参数被服务端拒绝
+        payload.pop("tool_choice", None)
+        payload.pop("parallel_tool_calls", None)
     if max_tokens is not None:
         payload["max_output_tokens"] = max_tokens
     payload.setdefault("store", False)
