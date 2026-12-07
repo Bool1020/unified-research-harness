@@ -10,7 +10,7 @@ from unified_harness.schemas.episode import EpisodeInput, EpisodeResult, Episode
 from unified_harness.schemas.events import CanonicalEvent
 
 from .config import RetryPolicy, RuntimeConfig
-from .context_manager import ContextManager
+from .context_manager import ContextManager, InsufficientHistoryError
 from .model_adapter import ModelProvider, ProviderError, ProviderResponse, provider_for_config
 from .policy import CandidateAssessment, CandidateResolution, EpisodePolicy, NoGuidancePolicy, RuntimeSnapshot, TurnPlan
 from .recorder import EventRecorder
@@ -258,8 +258,12 @@ def run_episode(
                 trigger_output_tokens = last_output_tokens
                 trigger_measured_tokens = int(trigger_input_tokens or 0) + int(trigger_output_tokens or 0)
                 try:
-                    summary_request, recent = context.build_summary_request(messages, config.model)
-                except ValueError:
+                    summary_request, recent = context.build_summary_request(
+                        messages,
+                        config.model,
+                        compaction_config=resolved_compaction,
+                    )
+                except InsufficientHistoryError:
                     summary_request = None
                 if summary_request is not None:
                     pre_messages = deepcopy(messages)

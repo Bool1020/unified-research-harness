@@ -84,6 +84,78 @@ def normalize_provider_response(raw: Any) -> ProviderResponse:
     )
 
 
+def _set_compatible(mapping: dict[str, Any], key: str, value: Any, *, path: str) -> None:
+    if key in mapping and mapping[key] != value:
+        raise ValueError(f"{path} conflicts with the normalized compaction setting")
+    mapping[key] = value
+
+
+def _apply_vllm_thinking_controls(
+    payload: dict[str, Any],
+    *,
+    thinking_enabled: bool | None,
+    thinking_budget_tokens: int | None,
+) -> None:
+    if thinking_enabled is not None:
+        raw_kwargs = payload.get("chat_template_kwargs")
+        if raw_kwargs is None:
+            raw_kwargs = {}
+        if not isinstance(raw_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be an object")
+        kwargs = deepcopy(raw_kwargs)
+        _set_compatible(
+            kwargs,
+            "enable_thinking",
+            thinking_enabled,
+            path="extra_body.chat_template_kwargs.enable_thinking",
+        )
+        payload["chat_template_kwargs"] = kwargs
+    if thinking_budget_tokens is not None:
+        _set_compatible(
+            payload,
+            "thinking_token_budget",
+            thinking_budget_tokens,
+            path="extra_body.thinking_token_budget",
+        )
+
+
+def to_chat_completions_request(request_payload: dict[str, Any]) -> dict[str, Any]:
+    """Lower canonical reasoning controls to a Chat Completions wire payload."""
+    payload = deepcopy(request_payload)
+    profile = str(payload.pop("_harness_provider_profile", "generic"))
+    reasoning_summary = payload.pop("_harness_reasoning_summary", None)
+    thinking_enabled = payload.pop("_harness_thinking_enabled", None)
+    thinking_budget_tokens = payload.pop("_harness_thinking_budget_tokens", None)
+    reasoning_effort = payload.get("reasoning_effort")
+
+    if reasoning_summary is not None:
+        raise ValueError("reasoning_summary is only supported by the Responses API")
+    if profile == "vllm":
+        _apply_vllm_thinking_controls(
+            payload,
+            thinking_enabled=thinking_enabled,
+            thinking_budget_tokens=thinking_budget_tokens,
+        )
+    elif thinking_enabled is not None or thinking_budget_tokens is not None:
+        raise ValueError("thinking_enabled and thinking_budget_tokens require provider_profile='vllm'")
+
+    # OpenAI reasoning models reject Chat's legacy max_tokens and commonly
+    # reject sampling controls. Preserve legacy OpenAI-compatible behavior for
+    # generic/vLLM endpoints, which may implement a different parameter set.
+    if profile == "openai" and reasoning_effort is not None:
+        max_tokens = payload.pop("max_tokens", None)
+        if max_tokens is not None:
+            _set_compatible(
+                payload,
+                "max_completion_tokens",
+                max_tokens,
+                path="extra_body.max_completion_tokens",
+            )
+        payload.pop("temperature", None)
+        payload.pop("top_p", None)
+    return payload
+
+
 class OpenAICompatibleProvider:
     """Dependency-free Chat Completions client for OpenAI/vLLM/SGLang endpoints."""
 
@@ -100,12 +172,13 @@ class OpenAICompatibleProvider:
         self.headers = dict(headers or {})
 
     def complete(self, request_payload: dict[str, Any], *, timeout: float | None = None) -> ProviderResponse:
+        wire_payload = to_chat_completions_request(request_payload)
         headers = {"Content-Type": "application/json", **self.headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         http_request = request.Request(
             self.url,
-            data=json.dumps(request_payload, ensure_ascii=False).encode("utf-8"),
+            data=json.dumps(wire_payload, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
         )
@@ -122,7 +195,7 @@ class OpenAICompatibleProvider:
         except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise ProviderError(f"provider request failed: {exc}", retryable=True) from exc
         response = normalize_provider_response(raw)
-        response.request_payload = deepcopy(request_payload)
+        response.request_payload = wire_payload
         return response
 
 
@@ -243,6 +316,11 @@ def _responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def to_responses_request(request_payload: dict[str, Any]) -> dict[str, Any]:
     """Convert the harness's canonical Chat-style boundary into /responses input."""
     payload = deepcopy(request_payload)
+    profile = str(payload.pop("_harness_provider_profile", "generic"))
+    reasoning_summary = payload.pop("_harness_reasoning_summary", None)
+    thinking_enabled = payload.pop("_harness_thinking_enabled", None)
+    thinking_budget_tokens = payload.pop("_harness_thinking_budget_tokens", None)
+    reasoning_effort = payload.pop("reasoning_effort", None)
     messages = payload.pop("messages", [])
     tools = payload.pop("tools", None) or []
     max_tokens = payload.pop("max_tokens", None)
@@ -250,6 +328,28 @@ def to_responses_request(request_payload: dict[str, Any]) -> dict[str, Any]:
     # opt in by putting them under Responses-specific provider code later.
     payload.pop("temperature", None)
     payload.pop("top_p", None)
+    raw_reasoning = payload.get("reasoning")
+    if raw_reasoning is None:
+        raw_reasoning = {}
+    if not isinstance(raw_reasoning, dict):
+        raise ValueError("reasoning must be an object for the Responses API")
+    reasoning = deepcopy(raw_reasoning)
+    if reasoning_effort is not None:
+        _set_compatible(reasoning, "effort", reasoning_effort, path="extra_body.reasoning.effort")
+    if reasoning_summary is not None:
+        _set_compatible(reasoning, "summary", reasoning_summary, path="extra_body.reasoning.summary")
+    if reasoning:
+        payload["reasoning"] = reasoning
+    else:
+        payload.pop("reasoning", None)
+    if profile == "vllm":
+        _apply_vllm_thinking_controls(
+            payload,
+            thinking_enabled=thinking_enabled,
+            thinking_budget_tokens=thinking_budget_tokens,
+        )
+    elif thinking_enabled is not None or thinking_budget_tokens is not None:
+        raise ValueError("thinking_enabled and thinking_budget_tokens require provider_profile='vllm'")
     payload["input"] = _responses_input(messages)
     if tools:
         payload["tools"] = _responses_tools(tools)

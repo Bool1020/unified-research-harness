@@ -8,6 +8,8 @@ from typing import Any
 
 
 UPSTREAM_COMMIT = "72e8a44737aadabc8c3f9e5c7ea76883b9c7032f"
+REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+PROVIDER_PROFILES = {"auto", "openai", "vllm", "generic"}
 DEFAULT_SYSTEM_PROMPT = (
     "You are a research agent. Use the available tools when evidence is needed. "
     "Do not invent tool results. Return a concise, grounded final answer."
@@ -38,11 +40,19 @@ class CompactionModelConfig:
     endpoint: str | None = None
     api_key_env: str | None = None
     api_protocol: str | None = None
+    provider_profile: str = "auto"
     temperature: float = 0.0
     top_p: float | None = None
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
     retry: RetryPolicy | None = None
+    # Unified reasoning controls. Providers translate these to their wire format:
+    # Responses -> reasoning.{effort,summary}; Chat -> reasoning_effort;
+    # vLLM additionally supports chat_template_kwargs and thinking_token_budget.
+    reasoning_effort: str | None = None
+    reasoning_summary: str | None = None
+    thinking_enabled: bool | None = None
+    thinking_budget_tokens: int | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -54,6 +64,14 @@ class CompactionModelConfig:
             raise ValueError("compaction api_key_env must not be empty when configured")
         if self.api_protocol is not None and self.api_protocol not in {"chat_completions", "responses"}:
             raise ValueError("compaction api_protocol must be 'chat_completions' or 'responses'")
+        if self.provider_profile not in PROVIDER_PROFILES:
+            raise ValueError(f"compaction provider_profile must be one of {sorted(PROVIDER_PROFILES)}")
+        if self.reasoning_effort is not None and self.reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"compaction reasoning_effort must be one of {sorted(REASONING_EFFORTS)}")
+        if self.reasoning_summary is not None and not self.reasoning_summary.strip():
+            raise ValueError("compaction reasoning_summary must not be empty when configured")
+        if self.thinking_budget_tokens is not None and self.thinking_budget_tokens < 1:
+            raise ValueError("compaction thinking_budget_tokens must be positive")
         if self.max_output_tokens is not None and self.max_output_tokens < 1:
             raise ValueError("compaction max_output_tokens must be positive")
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
@@ -65,6 +83,13 @@ class CompactionModelConfig:
         if isinstance(data.get("retry"), dict):
             data["retry"] = RetryPolicy(**data["retry"])
         return cls(**data)
+
+    @property
+    def effective_provider_profile(self) -> str:
+        if self.provider_profile != "auto":
+            return self.provider_profile
+        endpoint = (self.endpoint or "").casefold()
+        return "openai" if "api.openai.com" in endpoint else "generic"
 
 
 @dataclass(frozen=True)
@@ -152,6 +177,7 @@ class RuntimeConfig:
             endpoint=(override.endpoint if override and override.endpoint is not None else self.endpoint),
             api_key_env=(override.api_key_env if override and override.api_key_env is not None else self.api_key_env),
             api_protocol=(override.api_protocol if override and override.api_protocol is not None else self.api_protocol),
+            provider_profile=(override.provider_profile if override is not None else "auto"),
             temperature=(override.temperature if override is not None else 0.0),
             top_p=(override.top_p if override is not None else None),
             max_output_tokens=(
@@ -165,6 +191,10 @@ class RuntimeConfig:
                 else self.model_timeout_seconds
             ),
             retry=(override.retry if override and override.retry is not None else self.retry),
+            reasoning_effort=(override.reasoning_effort if override is not None else None),
+            reasoning_summary=(override.reasoning_summary if override is not None else None),
+            thinking_enabled=(override.thinking_enabled if override is not None else None),
+            thinking_budget_tokens=(override.thinking_budget_tokens if override is not None else None),
             extra_body=(dict(override.extra_body) if override is not None else {}),
         )
 

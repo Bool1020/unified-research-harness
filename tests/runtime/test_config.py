@@ -79,7 +79,11 @@ def test_compaction_model_config_supports_decoupled_and_same_model_modes():
                 "api_key_env": "SUMMARY_KEY",
                 "temperature": 0.1,
                 "max_output_tokens": 1024,
-                "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+                "provider_profile": "vllm",
+                "reasoning_effort": "low",
+                "thinking_enabled": True,
+                "thinking_budget_tokens": 512,
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": True}},
             },
         },
     })
@@ -89,7 +93,11 @@ def test_compaction_model_config_supports_decoupled_and_same_model_modes():
     assert resolved.endpoint == "https://summary.test/v1"
     assert resolved.api_key_env == "SUMMARY_KEY"
     assert resolved.max_output_tokens == 1024
-    assert resolved.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert resolved.provider_profile == "vllm"
+    assert resolved.reasoning_effort == "low"
+    assert resolved.thinking_enabled is True
+    assert resolved.thinking_budget_tokens == 512
+    assert resolved.extra_body == {"chat_template_kwargs": {"enable_thinking": True}}
     assert decoupled.config_hash != default_cfg.config_hash
 
     # 字符串简写形式也应支持
@@ -100,3 +108,17 @@ def test_compaction_model_config_supports_decoupled_and_same_model_modes():
     assert isinstance(shorthand.context.compaction_model, CompactionModelConfig)
     assert shorthand.context.compaction_model.model == "shared-endpoint-summarizer"
     assert not shorthand.uses_separate_compaction_provider
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_compaction_reasoning_effort_accepts_supported_superset(effort):
+    assert CompactionModelConfig(reasoning_effort=effort).reasoning_effort == effort
+
+
+def test_compaction_reasoning_controls_validate_values():
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        CompactionModelConfig(reasoning_effort="turbo")
+    with pytest.raises(ValueError, match="provider_profile"):
+        CompactionModelConfig(provider_profile="unknown")
+    with pytest.raises(ValueError, match="thinking_budget_tokens"):
+        CompactionModelConfig(thinking_budget_tokens=0)

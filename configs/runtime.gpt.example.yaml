@@ -30,6 +30,11 @@ runtime:
     compact_trigger_tokens: 112000
     recent_messages: 8
     summary_max_tokens: 2048
+    # 压缩使用较低推理强度；Responses Provider 会转换为 reasoning.{effort,summary}
+    compaction_model:
+      provider_profile: openai
+      reasoning_effort: low
+      reasoning_summary: auto
   retry:
     max_attempts: 3
     initial_backoff_seconds: 0.5
