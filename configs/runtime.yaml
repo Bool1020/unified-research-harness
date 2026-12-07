@@ -30,8 +30,14 @@ runtime:
     #   endpoint: https://dsh2026.claxlink.top:36508/v1
     #   api_key_env: NEW_API_KEY
     #   api_protocol: chat_completions
+    #   # auto 会仅对 api.openai.com 识别为 OpenAI；vLLM 请显式配置
+    #   provider_profile: vllm  # auto | openai | vllm | generic
     #   temperature: 0.0
     #   max_output_tokens: 2048
+    #   reasoning_effort: low
+    #   thinking_enabled: true
+    #   thinking_budget_tokens: 1024
+    #   # Responses API 还可设置 reasoning_summary: auto
     #   extra_body: {}
   retry:
     max_attempts: 3

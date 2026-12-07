@@ -8,6 +8,7 @@ from unified_harness.runtime.model_adapter import (
     ProviderError,
     normalize_provider_response,
     normalize_responses_response,
+    to_chat_completions_request,
     to_responses_request,
 )
 
@@ -97,3 +98,82 @@ def test_responses_request_omits_tool_fields_when_no_tools():
     assert "tools" not in wire
     assert "tool_choice" not in wire
     assert "parallel_tool_calls" not in wire
+
+
+def test_responses_request_maps_normalized_reasoning_controls():
+    wire = to_responses_request({
+        "model": "gpt-test",
+        "messages": [{"role": "user", "content": "summarize"}],
+        "reasoning_effort": "low",
+        "_harness_reasoning_summary": "auto",
+        "_harness_provider_profile": "openai",
+        "max_tokens": 200,
+        "temperature": 0.0,
+    })
+
+    assert wire["reasoning"] == {"effort": "low", "summary": "auto"}
+    assert wire["max_output_tokens"] == 200
+    assert "reasoning_effort" not in wire
+    assert "temperature" not in wire
+    assert not any(key.startswith("_harness_") for key in wire)
+
+
+def test_openai_chat_reasoning_uses_supported_token_and_sampling_fields():
+    wire = to_chat_completions_request({
+        "model": "gpt-test",
+        "messages": [{"role": "user", "content": "summarize"}],
+        "reasoning_effort": "low",
+        "_harness_provider_profile": "openai",
+        "max_tokens": 200,
+        "temperature": 0.0,
+        "top_p": 0.9,
+    })
+
+    assert wire["reasoning_effort"] == "low"
+    assert wire["max_completion_tokens"] == 200
+    assert "max_tokens" not in wire
+    assert "temperature" not in wire
+    assert "top_p" not in wire
+
+
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+def test_vllm_thinking_controls_map_for_both_protocols(protocol):
+    request_payload = {
+        "model": "qwen-test",
+        "messages": [{"role": "user", "content": "summarize"}],
+        "reasoning_effort": "none",
+        "_harness_provider_profile": "vllm",
+        "_harness_thinking_enabled": False,
+        "_harness_thinking_budget_tokens": 256,
+        "max_tokens": 200,
+    }
+
+    wire = (
+        to_chat_completions_request(request_payload)
+        if protocol == "chat"
+        else to_responses_request(request_payload)
+    )
+    assert wire["chat_template_kwargs"] == {"enable_thinking": False}
+    assert wire["thinking_token_budget"] == 256
+    if protocol == "responses":
+        assert wire["reasoning"]["effort"] == "none"
+    else:
+        assert wire["reasoning_effort"] == "none"
+
+
+def test_normalized_reasoning_controls_reject_conflicting_extra_body():
+    with pytest.raises(ValueError, match="conflicts"):
+        to_responses_request({
+            "model": "gpt-test",
+            "messages": [{"role": "user", "content": "summarize"}],
+            "reasoning": {"effort": "high"},
+            "reasoning_effort": "low",
+        })
+
+    with pytest.raises(ValueError, match="provider_profile='vllm'"):
+        to_chat_completions_request({
+            "model": "gpt-test",
+            "messages": [{"role": "user", "content": "summarize"}],
+            "_harness_provider_profile": "openai",
+            "_harness_thinking_enabled": False,
+        })

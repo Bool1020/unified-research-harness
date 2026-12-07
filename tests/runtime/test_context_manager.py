@@ -35,6 +35,10 @@ def test_build_summary_request_applies_independent_compaction_model_and_params()
             temperature=0.2,
             top_p=0.9,
             max_output_tokens=1024,
+            provider_profile="vllm",
+            reasoning_effort="low",
+            thinking_enabled=False,
+            thinking_budget_tokens=256,
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         ),
     )
@@ -52,5 +56,9 @@ def test_build_summary_request_applies_independent_compaction_model_and_params()
     assert req["temperature"] == 0.2
     assert req["top_p"] == 0.9
     assert req["max_tokens"] == 1024
+    assert req["reasoning_effort"] == "low"
+    assert req["_harness_provider_profile"] == "vllm"
+    assert req["_harness_thinking_enabled"] is False
+    assert req["_harness_thinking_budget_tokens"] == 256
     assert req["chat_template_kwargs"] == {"enable_thinking": False}
     assert len(recent) == 2
