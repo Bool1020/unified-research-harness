@@ -68,11 +68,14 @@ class ContextManager:
             **deepcopy(compaction.extra_body if compaction is not None else {}),
             "model": summary_model,
             "messages": request_messages,
-            "tools": [],
-            "tool_choice": "none",
             "temperature": temperature,
             "max_tokens": summary_max_tokens,
         }
+        # Context compaction never uses tools. Remove stale tool fields from
+        # extra_body as well to preserve OpenAI/vLLM empty-tools compatibility.
+        request.pop("tools", None)
+        request.pop("tool_choice", None)
+        request.pop("parallel_tool_calls", None)
         if compaction is not None and compaction.top_p is not None:
             request["top_p"] = compaction.top_p
         return request, deepcopy(messages[split:])
