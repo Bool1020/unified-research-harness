@@ -41,7 +41,7 @@ class CompactionModelConfig:
     api_key_env: str | None = None
     api_protocol: str | None = None
     provider_profile: str = "auto"
-    temperature: float = 0.0
+    temperature: float | None = None
     top_p: float | None = None
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
@@ -97,7 +97,7 @@ class ContextPolicy:
     max_input_tokens: int = 128_000
     compact_trigger_tokens: int = 112_000
     recent_messages: int = 8
-    summary_max_tokens: int = 2_048
+    summary_max_tokens: int = 16_384
     compaction_model: CompactionModelConfig | None = None
 
     def __post_init__(self) -> None:
@@ -127,25 +127,26 @@ class RuntimeConfig:
     api_protocol: str = "chat_completions"
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     system_prompt_version: str = "v1"
-    tool_registry_version: str = "v1"
-    temperature: float = 0.0
-    top_p: float = 1.0
-    max_output_tokens: int = 4_096
-    max_turns: int = 32
-    max_tool_calls: int = 64
+    temperature: float = 1.0
+    top_p: float = 0.95
+    max_output_tokens: int = 65_536
+    max_turns: int = 64
+    max_tool_calls: int = 128
     max_total_tokens: int | None = None
-    # 三大评测协议均未硬性限定单题超时，统一默认放宽至 1800s 并预留末尾 120s 强制收尾
+    # 单题默认预算 30 分钟（WideSearch 可在配置中放宽至 60 分钟），预留末尾 5 分钟强制收尾
     time_budget_seconds: float = 1800.0
-    finalization_reserve_seconds: float = 120.0
-    model_timeout_seconds: float = 120.0
-    tool_timeout_seconds: float = 60.0
+    finalization_reserve_seconds: float = 300.0
+    model_timeout_seconds: float = 600.0
+    tool_timeout_seconds: float = 120.0
     tool_choice: str = "auto"
     native_fc_only: bool = True
     parallel_tool_calls: bool = True
     context: ContextPolicy = field(default_factory=ContextPolicy)
-    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    retry: RetryPolicy = field(
+        default_factory=lambda: RetryPolicy(max_attempts=5, initial_backoff_seconds=2.0, max_backoff_seconds=30.0)
+    )
     tool_retry: RetryPolicy = field(
-        default_factory=lambda: RetryPolicy(max_attempts=3, initial_backoff_seconds=0.5, max_backoff_seconds=8.0)
+        default_factory=lambda: RetryPolicy(max_attempts=3, initial_backoff_seconds=1.0, max_backoff_seconds=10.0)
     )
     upstream_commit: str = UPSTREAM_COMMIT
     runtime_version: str = "0.1.0"
@@ -178,8 +179,16 @@ class RuntimeConfig:
             api_key_env=(override.api_key_env if override and override.api_key_env is not None else self.api_key_env),
             api_protocol=(override.api_protocol if override and override.api_protocol is not None else self.api_protocol),
             provider_profile=(override.provider_profile if override is not None else "auto"),
-            temperature=(override.temperature if override is not None else 0.0),
-            top_p=(override.top_p if override is not None else None),
+            temperature=(
+                override.temperature
+                if override and override.temperature is not None
+                else self.temperature
+            ),
+            top_p=(
+                override.top_p
+                if override and override.top_p is not None
+                else self.top_p
+            ),
             max_output_tokens=(
                 override.max_output_tokens
                 if override and override.max_output_tokens is not None

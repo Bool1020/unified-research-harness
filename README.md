@@ -70,7 +70,6 @@ runtime:
   api_key_env: NEW_API_KEY
   api_protocol: chat_completions
   system_prompt_file: ../prompts/base_deep_search.md
-  tool_registry_version: v3
 ```
 
 Important fields:
@@ -116,8 +115,6 @@ Tool settings live in `configs/tools.yaml`:
 | `visit` | Jina Reader | `JINA_API_KEY` | Fetch readable webpage content. |
 | `python` | Alibaba Agent Sandbox | `E2B_API_KEY` | Run calculations and data processing remotely. |
 
-The tool registry version must match `runtime.tool_registry_version`. Bump both whenever tool schemas or behavior change so the runtime configuration hash also changes.
-
 For trusted local development, Python can run without a cloud sandbox:
 
 ```yaml
@@ -159,7 +156,7 @@ python scripts/evaluate.py BENCHMARK DATASET.jsonl \
 
 `BENCHMARK` is one of `browsecomp`, `deepsearchqa`, or `widesearch`.
 
-For WideSearch, use the larger-budget 64K configuration:
+For WideSearch, use the 60-minute / 128K configuration:
 
 ```bash
 python scripts/evaluate.py widesearch DATASET.jsonl \
@@ -245,8 +242,7 @@ First run the GPT teacher with the Responses configuration and save canonical ev
 ```bash
 python scripts/build_teacher_prefix.py runs/gpt-teacher-events.jsonl \
   --output-dir artifacts/teacher \
-  --expected-effort high \
-  --tool-registry-version v3
+  --expected-effort high
 ```
 
 The builder copies only the leading complete assistant/tool rounds before the first reasoning boundary. Plaintext `reasoning_content`, a Responses `reasoning` item, `encrypted_content`, or nonzero `usage.reasoning_tokens` all establish the boundary. The boundary round itself is never copied, and tool calls/results must pair exactly by `call_id`.

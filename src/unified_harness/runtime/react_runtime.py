@@ -87,10 +87,6 @@ def run_episode(
     compaction_provider: ModelProvider | None = None,
 ) -> EpisodeResult:
     """Run the repository's single ReAct loop with an optional external policy."""
-    if tools.version != config.tool_registry_version:
-        raise ValueError(
-            f"tool registry version {tools.version!r} does not match config {config.tool_registry_version!r}"
-        )
     provider = provider or provider_for_config(config)
     resolved_compaction = config.resolved_compaction_config()
     # 独立配置压缩连接参数时实例化专用 Provider，否则复用被测模型 Provider

@@ -15,7 +15,6 @@ def main() -> int:
     parser.add_argument("events", help="Canonical teacher events JSONL")
     parser.add_argument("--output-dir", default="artifacts/teacher")
     parser.add_argument("--expected-effort")
-    parser.add_argument("--tool-registry-version")
     args = parser.parse_args()
     destination = Path(args.output_dir)
     destination.mkdir(parents=True, exist_ok=True)
@@ -24,7 +23,6 @@ def main() -> int:
     for episode_id, rows in group_events(load_events(args.events)).items():
         artifact = build_teacher_artifact(
             rows, expected_effort=args.expected_effort,
-            tool_registry_version=args.tool_registry_version,
         )
         artifact_id = str(artifact["episode_id"])
         if artifact_id in written:

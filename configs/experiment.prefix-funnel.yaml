@@ -2,7 +2,6 @@ experiment:
   method: trajectory_funnel_teacher_prefix
   artifact_root: ../artifacts/teacher
   expected_effort: high
-  tool_registry_version: v3
   reminder_role: system
   max_guided_candidates: 3
 

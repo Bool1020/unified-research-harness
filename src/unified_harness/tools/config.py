@@ -12,7 +12,6 @@ from .visit import visit_tool
 
 def tools_from_dict(value: dict[str, Any]) -> ToolRegistry:
     data = dict(value.get("tools", value))
-    version = str(data.get("version", "v1"))
     enabled = data.get("enabled", ["search", "visit", "python"])
     if not isinstance(enabled, list) or not all(isinstance(name, str) for name in enabled):
         raise ValueError("tools.enabled must be a list of tool names")
@@ -27,7 +26,7 @@ def tools_from_dict(value: dict[str, Any]) -> ToolRegistry:
         "visit": lambda: visit_tool(**dict(data.get("visit") or {})),
         "python": lambda: python_tool(**dict(data.get("python") or {})),
     }
-    return ToolRegistry([builders[name]() for name in enabled], version=version)
+    return ToolRegistry([builders[name]() for name in enabled])
 
 
 def tools_from_yaml(path: str | Path) -> ToolRegistry:

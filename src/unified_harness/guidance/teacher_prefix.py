@@ -37,7 +37,6 @@ def _response_id(event: dict[str, Any]) -> str | None:
 
 def build_teacher_artifact(
     events: list[dict[str, Any]], *, expected_effort: str | None = None,
-    tool_registry_version: str | None = None,
 ) -> dict[str, Any]:
     if not events:
         raise ValueError("teacher event stream is empty")
@@ -114,7 +113,6 @@ def build_teacher_artifact(
         "schema_version": "teacher-prefix-v1", "episode_id": episode_id,
         "teacher_episode_id": teacher_episode_id, "query": query,
         "runtime_config_hash": started.get("runtime_config_hash"),
-        "tool_registry_version": tool_registry_version,
         "expected_effort": expected_effort, "teacher_effort": teacher_effort,
         "teacher_rounds": rounds, "prefix_messages": prefix_messages,
         "leading_reasoning_free_rounds": copied_rounds,

@@ -42,7 +42,6 @@ class ExperimentConfig:
     method: str
     artifact_root: str
     expected_effort: str | None = None
-    tool_registry_version: str | None = None
     reminder_role: str = "system"
     max_guided_candidates: int = 3
     controller: GuidanceCallConfig | None = None

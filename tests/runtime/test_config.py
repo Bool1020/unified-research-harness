@@ -35,9 +35,19 @@ def test_yaml_rejects_inline_and_file_prompt_together(tmp_path):
 
 def test_default_time_budget_finalization_reserve_and_tool_retry():
     cfg = RuntimeConfig(model="fake")
+    assert cfg.temperature == 1.0
+    assert cfg.top_p == 0.95
+    assert cfg.max_output_tokens == 65_536
+    assert cfg.max_turns == 64
+    assert cfg.max_tool_calls == 128
     assert cfg.time_budget_seconds == 1800.0
-    assert cfg.finalization_reserve_seconds == 120.0
+    assert cfg.finalization_reserve_seconds == 300.0
+    assert cfg.model_timeout_seconds == 600.0
+    assert cfg.tool_timeout_seconds == 120.0
+    assert cfg.context.summary_max_tokens == 16_384
+    assert cfg.retry.max_attempts == 5
     assert cfg.tool_retry.max_attempts == 3
+    assert not hasattr(cfg, "tool_registry_version")
 
     with pytest.raises(ValueError, match="finalization_reserve_seconds"):
         RuntimeConfig(model="fake", time_budget_seconds=100, finalization_reserve_seconds=120)
@@ -47,15 +57,44 @@ def test_default_time_budget_finalization_reserve_and_tool_retry():
 
 def test_repository_runtime_configs_load_with_updated_budgets():
     repo_root = Path(__file__).resolve().parents[2]
-    for name in ("runtime.yaml", "runtime.widesearch.yaml", "runtime.gpt.example.yaml"):
+    for name in ("runtime.yaml", "runtime.gpt.example.yaml"):
         cfg = RuntimeConfig.from_yaml(repo_root / "configs" / name)
+        assert cfg.temperature == 1.0
+        assert cfg.top_p == 0.95
+        assert cfg.max_output_tokens == 65_536
+        assert cfg.max_turns == 64
+        assert cfg.max_tool_calls == 128
         assert cfg.time_budget_seconds == 1800.0
-        assert cfg.finalization_reserve_seconds == 120.0
+        assert cfg.finalization_reserve_seconds == 300.0
+        assert cfg.model_timeout_seconds == 600.0
+        assert cfg.tool_timeout_seconds == 120.0
+        assert cfg.context.max_input_tokens == 128_000
+        assert cfg.context.summary_max_tokens == 16_384
+        assert cfg.retry.max_attempts == 5
         assert cfg.tool_retry.max_attempts == 3
+
+    widesearch = RuntimeConfig.from_yaml(repo_root / "configs" / "runtime.widesearch.yaml")
+    assert widesearch.time_budget_seconds == 3600.0
+    assert widesearch.finalization_reserve_seconds == 300.0
+    assert widesearch.max_output_tokens == 65_536
+    assert widesearch.context.max_input_tokens == 128_000
+    assert widesearch.context.summary_max_tokens == 16_384
 
     smoke = RuntimeConfig.from_yaml(repo_root / "configs" / "runtime.smoke.yaml")
     assert smoke.time_budget_seconds == 300.0
     assert smoke.finalization_reserve_seconds == 60.0
+    assert smoke.temperature == 1.0
+    assert smoke.top_p == 0.95
+
+    from unified_harness.guidance.config import ExperimentConfig
+    from unified_harness.tools import tools_from_yaml
+
+    registry = tools_from_yaml(repo_root / "configs" / "tools.yaml")
+    assert not hasattr(registry, "version")
+    assert [schema["function"]["name"] for schema in registry.schemas()] == ["python", "search", "visit"]
+    for exp_name in ("experiment.teacher-prefix-only.yaml", "experiment.prefix-funnel.yaml"):
+        exp = ExperimentConfig.from_yaml(repo_root / "configs" / exp_name)
+        assert not hasattr(exp, "tool_registry_version")
 
 
 def test_compaction_model_config_supports_decoupled_and_same_model_modes():

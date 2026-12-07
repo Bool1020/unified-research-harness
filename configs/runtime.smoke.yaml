@@ -5,9 +5,8 @@ runtime:
   api_protocol: chat_completions
   system_prompt_file: ../prompts/base_deep_search.md
   system_prompt_version: deep-search-v1
-  tool_registry_version: v3
-  temperature: 0.0
-  top_p: 1.0
+  temperature: 1.0
+  top_p: 0.95
   max_output_tokens: 2048
   max_turns: 6
   max_tool_calls: 12

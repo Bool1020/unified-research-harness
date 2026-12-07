@@ -73,7 +73,7 @@ class ContextManager:
             if compaction and compaction.max_output_tokens is not None
             else self.policy.summary_max_tokens
         )
-        temperature = compaction.temperature if compaction is not None else 0.0
+        temperature = compaction.temperature if compaction is not None and compaction.temperature is not None else 1.0
         request: dict[str, Any] = {
             **deepcopy(compaction.extra_body if compaction is not None else {}),
             "model": summary_model,

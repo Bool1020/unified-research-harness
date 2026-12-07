@@ -29,7 +29,7 @@ def artifact(prefix=True):
     call = {"id": "teacher-1", "type": "function", "function": {"name": "echo", "arguments": '{"value":"seed"}'}}
     return {
         "schema_version": "teacher-prefix-v1", "episode_id": "sample", "query": "research this",
-        "tool_registry_version": "v1", "expected_effort": "high", "teacher_complete": True,
+        "expected_effort": "high", "teacher_complete": True,
         "prefix_messages": ([
             {"role": "assistant", "content": None, "tool_calls": [call]},
             {"role": "tool", "tool_call_id": "teacher-1", "content": "teacher evidence"},
@@ -88,7 +88,7 @@ def test_teacher_builder_stops_at_plain_or_encrypted_reasoning_boundary():
          "message": {"role": "tool", "tool_call_id": "b", "content": "y"}},
         {"event_type": "episode_finished", "episode_id": "sample", "sequence": 6, "status": "succeeded"},
     ]
-    built = build_teacher_artifact(events, expected_effort="high", tool_registry_version="v1")
+    built = build_teacher_artifact(events, expected_effort="high")
     assert built["leading_reasoning_free_rounds"] == 1
     assert built["boundary_response_id"] == "encrypted"
     assert [message["role"] for message in built["prefix_messages"]] == ["assistant", "tool"]
@@ -97,7 +97,6 @@ def test_teacher_builder_stops_at_plain_or_encrypted_reasoning_boundary():
 def test_group2_prefix_continuation_validates_and_exports():
     experiment = ExperimentConfig(
         method="teacher_prefix_only", artifact_root="/unused", expected_effort="high",
-        tool_registry_version="v1",
     )
     policy = TeacherPrefixOnlyPolicy(artifact(), experiment)
     recorder = MemoryEventRecorder()
@@ -118,7 +117,7 @@ def test_group2_prefix_continuation_validates_and_exports():
 def test_group3_rejects_first_candidate_executes_second_and_exports_transient_reminder():
     experiment = ExperimentConfig(
         method="trajectory_funnel_teacher_prefix", artifact_root="/unused",
-        expected_effort="high", tool_registry_version="v1", max_guided_candidates=3,
+        expected_effort="high", max_guided_candidates=3,
         controller=guidance_config(), guard=guidance_config(),
     )
     controller = FakeProvider([json_response(contract()), json_response({**contract(), "completion_rule": "answer_now", "covered_requirement_ids": [1]})])

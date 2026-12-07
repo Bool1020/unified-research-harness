@@ -1,22 +1,23 @@
 runtime:
-  model: gpt-6.1-sol
+  model: gpt-6.2-sol
   endpoint: https://api.openai.com/v1
   api_key_env: OPENAI_API_KEY
   api_protocol: responses
   system_prompt_file: ../prompts/base_deep_search.md
   system_prompt_version: deep-search-v1
-  tool_registry_version: v3
-  max_output_tokens: 4096
-  max_turns: 32
-  max_tool_calls: 64
+  temperature: 1.0
+  top_p: 0.95
+  max_output_tokens: 65536
+  max_turns: 64
+  max_tool_calls: 128
   time_budget_seconds: 1800
-  finalization_reserve_seconds: 120
-  model_timeout_seconds: 120
-  tool_timeout_seconds: 60
+  finalization_reserve_seconds: 300
+  model_timeout_seconds: 600
+  tool_timeout_seconds: 120
   native_fc_only: true
   parallel_tool_calls: true
   upstream_commit: 72e8a44737aadabc8c3f9e5c7ea76883b9c7032f
-  runtime_version: 0.3.0-gpt-responses
+  runtime_version: 0.4.0-gpt-responses
   extra_body:
     reasoning:
       effort: high
@@ -29,17 +30,19 @@ runtime:
     max_input_tokens: 128000
     compact_trigger_tokens: 112000
     recent_messages: 8
-    summary_max_tokens: 2048
-    # 压缩使用较低推理强度；Responses Provider 会转换为 reasoning.{effort,summary}
+    summary_max_tokens: 16384
+    # 压缩使用较低推理强度；Responses Provider 会转换为 reasoning.{effort,summary} 并自动剥离 temperature/top_p
     compaction_model:
       provider_profile: openai
+      max_output_tokens: 16384
+      timeout_seconds: 300
       reasoning_effort: low
       reasoning_summary: auto
   retry:
-    max_attempts: 3
-    initial_backoff_seconds: 0.5
-    max_backoff_seconds: 8.0
+    max_attempts: 5
+    initial_backoff_seconds: 2.0
+    max_backoff_seconds: 30.0
   tool_retry:
     max_attempts: 3
-    initial_backoff_seconds: 0.5
-    max_backoff_seconds: 8.0
+    initial_backoff_seconds: 1.0
+    max_backoff_seconds: 10.0

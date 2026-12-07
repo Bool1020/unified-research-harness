@@ -1,6 +1,4 @@
 tools:
-  # Must match runtime.tool_registry_version in configs/runtime.yaml.
-  version: v3
   enabled:
     - search
     - visit
