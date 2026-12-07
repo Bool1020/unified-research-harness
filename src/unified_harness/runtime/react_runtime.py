@@ -9,7 +9,7 @@ from typing import Any
 from unified_harness.schemas.episode import EpisodeInput, EpisodeResult, EpisodeStatus
 from unified_harness.schemas.events import CanonicalEvent
 
-from .config import RuntimeConfig
+from .config import RetryPolicy, RuntimeConfig
 from .context_manager import ContextManager
 from .model_adapter import ModelProvider, ProviderError, ProviderResponse, provider_for_config
 from .policy import CandidateAssessment, CandidateResolution, EpisodePolicy, NoGuidancePolicy, RuntimeSnapshot, TurnPlan
@@ -83,6 +83,8 @@ def run_episode(
     recorder: EventRecorder,
     provider: ModelProvider | None = None,
     policy: EpisodePolicy | None = None,
+    *,
+    compaction_provider: ModelProvider | None = None,
 ) -> EpisodeResult:
     """Run the repository's single ReAct loop with an optional external policy."""
     if tools.version != config.tool_registry_version:
@@ -90,6 +92,14 @@ def run_episode(
             f"tool registry version {tools.version!r} does not match config {config.tool_registry_version!r}"
         )
     provider = provider or provider_for_config(config)
+    resolved_compaction = config.resolved_compaction_config()
+    # 独立配置压缩连接参数时实例化专用 Provider，否则复用被测模型 Provider
+    if compaction_provider is not None:
+        active_compaction_provider = compaction_provider
+    elif config.uses_separate_compaction_provider:
+        active_compaction_provider = provider_for_config(resolved_compaction)
+    else:
+        active_compaction_provider = provider
     policy = policy or NoGuidancePolicy()
     policy_identity = deepcopy(policy.identity)
     config_hash = config.config_hash
@@ -118,22 +128,33 @@ def run_episode(
             data=deepcopy({**policy_identity, **data}),
         ))
 
-    def add_usage(call_usage: dict[str, int]) -> None:
+    def add_usage(call_usage: dict[str, int], *, track_context_window: bool) -> None:
         nonlocal last_input_tokens, last_output_tokens
         for key in usage:
             usage[key] += int(call_usage.get(key, 0) or 0)
-        last_input_tokens = int(call_usage.get("input_tokens", 0) or 0)
-        last_output_tokens = int(call_usage.get("output_tokens", 0) or 0)
+        # 仅按被测模型调用的 token 用量衡量主上下文窗口，避免独立压缩模型污染触发阈值
+        if track_context_window:
+            last_input_tokens = int(call_usage.get("input_tokens", 0) or 0)
+            last_output_tokens = int(call_usage.get("output_tokens", 0) or 0)
 
     def request_model(
-        request_payload: dict[str, Any], *, kind: str, candidate_attempt: int | None = None,
+        request_payload: dict[str, Any],
+        *,
+        kind: str,
+        candidate_attempt: int | None = None,
+        active_provider: ModelProvider | None = None,
+        retry_policy: RetryPolicy | None = None,
+        timeout_limit: float | None = None,
     ) -> tuple[ProviderResponse, dict[str, Any]]:
         final_request = deepcopy(request_payload)
-        for provider_attempt in range(1, config.retry.max_attempts + 1):
+        target_provider = active_provider or provider
+        effective_retry = retry_policy or config.retry
+        effective_timeout_limit = timeout_limit if timeout_limit is not None else config.model_timeout_seconds
+        for provider_attempt in range(1, effective_retry.max_attempts + 1):
             try:
-                timeout = min(config.model_timeout_seconds, max(0.001, _remaining_time(started, config)))
-                response = provider.complete(deepcopy(final_request), timeout=timeout)
-                add_usage(response.usage)
+                timeout = min(effective_timeout_limit, max(0.001, _remaining_time(started, config)))
+                response = target_provider.complete(deepcopy(final_request), timeout=timeout)
+                add_usage(response.usage, track_context_window=(kind == "agent"))
                 return response, {
                     "call_kind": kind, "attempt": provider_attempt,
                     "candidate_attempt": candidate_attempt, "request": final_request,
@@ -153,11 +174,11 @@ def run_episode(
                     retryable=retryable,
                     provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
                 )
-                if not retryable or provider_attempt >= config.retry.max_attempts:
+                if not retryable or provider_attempt >= effective_retry.max_attempts:
                     raise
-                delay = min(config.retry.max_backoff_seconds, config.retry.initial_backoff_seconds * (2 ** (provider_attempt - 1)))
+                delay = min(effective_retry.max_backoff_seconds, effective_retry.initial_backoff_seconds * (2 ** (provider_attempt - 1)))
                 emit(
-                    "retry", operation="llm_call", attempt=provider_attempt,
+                    "retry", operation="llm_call", call_kind=kind, attempt=provider_attempt,
                     next_attempt=provider_attempt + 1, delay_seconds=delay, error=str(exc),
                     provider_status_code=exc.status_code if isinstance(exc, ProviderError) else None,
                 )
@@ -165,8 +186,21 @@ def run_episode(
                     time.sleep(min(delay, max(0.0, _remaining_time(started, config))))
         raise AssertionError("unreachable")
 
-    def call_and_emit(request_payload: dict[str, Any], *, kind: str) -> ProviderResponse:
-        response, event = request_model(request_payload, kind=kind)
+    def call_and_emit(
+        request_payload: dict[str, Any],
+        *,
+        kind: str,
+        active_provider: ModelProvider | None = None,
+        retry_policy: RetryPolicy | None = None,
+        timeout_limit: float | None = None,
+    ) -> ProviderResponse:
+        response, event = request_model(
+            request_payload,
+            kind=kind,
+            active_provider=active_provider,
+            retry_policy=retry_policy,
+            timeout_limit=timeout_limit,
+        )
         calls = response.message.get("tool_calls") or []
         content = response.message.get("content")
         accepted = not (
@@ -229,13 +263,20 @@ def run_episode(
                     summary_request = None
                 if summary_request is not None:
                     pre_messages = deepcopy(messages)
-                    summary_response = call_and_emit(summary_request, kind="compaction")
+                    summary_response = call_and_emit(
+                        summary_request,
+                        kind="compaction",
+                        active_provider=active_compaction_provider,
+                        retry_policy=resolved_compaction.retry,
+                        timeout_limit=resolved_compaction.timeout_seconds,
+                    )
                     summary_text = str(summary_response.message.get("content") or "").strip()
                     if summary_response.message.get("tool_calls") or not summary_text:
                         emit(
                             "context_revision", status="failed", pre_messages=pre_messages,
                             summary_request=summary_request, summary_response=summary_response.raw_response,
                             post_messages=pre_messages, error="invalid compaction response",
+                            compaction_model=resolved_compaction.model,
                             trigger_source="api_usage_input_plus_output",
                             trigger_input_tokens=trigger_input_tokens,
                             trigger_output_tokens=trigger_output_tokens,
@@ -245,10 +286,14 @@ def run_episode(
                     else:
                         messages = context.apply_summary(pre_messages, recent, summary_text)
                         revision += 1
+                        # 压缩成功后清空上次窗口观测，待下一轮被测模型返回新的真实用量后再判断是否需要继续压缩
+                        last_input_tokens = None
+                        last_output_tokens = None
                         emit(
                             "context_revision", status="ok", pre_messages=pre_messages,
                             summary_request=summary_request, summary_response=summary_response.raw_response,
                             post_messages=messages, revision=revision,
+                            compaction_model=resolved_compaction.model,
                             trigger_source="api_usage_input_plus_output",
                             trigger_input_tokens=trigger_input_tokens,
                             trigger_output_tokens=trigger_output_tokens,
@@ -256,16 +301,32 @@ def run_episode(
                             trigger_threshold_tokens=config.context.compact_trigger_tokens,
                         )
 
-            force_finalize = turns == config.max_turns - 1 or tool_count >= config.max_tool_calls
+            remaining_time = _remaining_time(started, config)
+            if remaining_time <= 0:
+                emit("budget_exhausted", budget="time", limit=config.time_budget_seconds)
+                return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "time budget exhausted")
+            # 剩余时间进入末尾预留窗口（默认 120s）时自动切入强制收尾，防止中途强杀丢轨迹
+            time_finalize = (
+                config.finalization_reserve_seconds > 0
+                and remaining_time <= config.finalization_reserve_seconds
+            )
+            force_finalize = turns == config.max_turns - 1 or tool_count >= config.max_tool_calls or time_finalize
             canonical_before = deepcopy(messages)
             if force_finalize:
                 finalization_message = {"role": "user", "content": FINALIZATION_PROMPT}
                 messages.append(finalization_message)
                 canonical_before = deepcopy(messages)
+                if turns == config.max_turns - 1:
+                    finalization_reason = "turn_budget"
+                elif tool_count >= config.max_tool_calls:
+                    finalization_reason = "tool_budget"
+                else:
+                    finalization_reason = "time_budget"
                 emit(
                     "finalization_started",
-                    reason="turn_budget" if turns == config.max_turns - 1 else "tool_budget",
+                    reason=finalization_reason,
                     message=finalization_message, turns_used=turns, tool_calls_used=tool_count,
+                    remaining_time_seconds=round(max(0.0, remaining_time), 3),
                 )
                 response, call_event = request_model(
                     _request_payload(config, messages, [], "none", False), kind="agent",
@@ -405,7 +466,29 @@ def run_episode(
                 emit("tool_started", tool_call_id=call_id, tool_name=name, arguments=arguments)
                 tool_error = None
                 try:
-                    value = tools.execute(name, arguments, timeout=config.tool_timeout_seconds)
+                    tool_remaining = _remaining_time(started, config)
+                    if tool_remaining <= 0:
+                        raise TimeoutError("episode time budget exhausted before tool execution")
+                    # 工具超时与重试退避均受剩余时间预算约束，避免挤占末尾收尾窗口或超时卡死
+                    effective_tool_timeout = min(config.tool_timeout_seconds, max(0.001, tool_remaining))
+                    value = tools.execute(
+                        name,
+                        arguments,
+                        timeout=effective_tool_timeout,
+                        retry=config.tool_retry,
+                        on_retry=lambda info, cid=call_id: emit(
+                            "retry",
+                            operation="tool_call",
+                            tool_call_id=cid,
+                            tool_name=info["tool_name"],
+                            attempt=info["attempt"],
+                            next_attempt=info["next_attempt"],
+                            delay_seconds=info["delay_seconds"],
+                            error=info["error"],
+                            status_code=info["status_code"],
+                        ),
+                        sleep=lambda seconds: time.sleep(min(seconds, max(0.0, _remaining_time(started, config)))),
+                    )
                     result_content = _result_content(value)
                 except Exception as exc:
                     tool_error = f"{type(exc).__name__}: {exc}"

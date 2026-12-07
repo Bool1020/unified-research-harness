@@ -55,13 +55,29 @@ class ContextManager:
                 ),
             },
         ]
-        # 上下文压缩无需工具，省略 tools/tool_choice/parallel_tool_calls 以兼容 OpenAI/vLLM 校验
-        request = {
-            "model": model,
+        compaction = self.policy.compaction_model
+        # 优先使用 ContextPolicy 独立配置的压缩模型与采样参数，未配置时回退到被测模型
+        summary_model = compaction.model if compaction and compaction.model is not None else model
+        summary_max_tokens = (
+            compaction.max_output_tokens
+            if compaction and compaction.max_output_tokens is not None
+            else self.policy.summary_max_tokens
+        )
+        temperature = compaction.temperature if compaction is not None else 0.0
+        request: dict[str, Any] = {
+            **deepcopy(compaction.extra_body if compaction is not None else {}),
+            "model": summary_model,
             "messages": request_messages,
-            "temperature": 0.0,
-            "max_tokens": self.policy.summary_max_tokens,
+            "temperature": temperature,
+            "max_tokens": summary_max_tokens,
         }
+        # Context compaction never uses tools. Remove stale tool fields from
+        # extra_body as well to preserve OpenAI/vLLM empty-tools compatibility.
+        request.pop("tools", None)
+        request.pop("tool_choice", None)
+        request.pop("parallel_tool_calls", None)
+        if compaction is not None and compaction.top_p is not None:
+            request["top_p"] = compaction.top_p
         return request, deepcopy(messages[split:])
 
     def apply_summary(

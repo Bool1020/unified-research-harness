@@ -1,6 +1,6 @@
 """Public API for the unified research harness."""
 
-from .runtime.config import ContextPolicy, RetryPolicy, RuntimeConfig
+from .runtime.config import CompactionModelConfig, ContextPolicy, RetryPolicy, RuntimeConfig
 from .runtime.model_adapter import OpenAICompatibleProvider, OpenAIResponsesProvider, ProviderResponse, provider_for_config
 from .runtime.react_runtime import run_episode
 from .runtime.recorder import EventRecorder, JsonlEventRecorder, MemoryEventRecorder
@@ -8,6 +8,7 @@ from .runtime.tool_registry import Tool, ToolRegistry
 from .schemas.episode import EpisodeInput, EpisodeResult, EpisodeStatus
 
 __all__ = [
+    "CompactionModelConfig",
     "EpisodeInput",
     "EpisodeResult",
     "EpisodeStatus",

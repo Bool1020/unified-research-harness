@@ -1,4 +1,4 @@
-from unified_harness.runtime.config import ContextPolicy, RuntimeConfig
+from unified_harness.runtime.config import CompactionModelConfig, ContextPolicy, RuntimeConfig
 from unified_harness.runtime.context_manager import ContextManager
 
 
@@ -22,3 +22,35 @@ def test_legacy_character_ratio_is_accepted_but_ignored():
     })
 
     assert not hasattr(config.context, "chars_per_token")
+
+
+def test_build_summary_request_applies_independent_compaction_model_and_params():
+    policy = ContextPolicy(
+        max_input_tokens=128_000,
+        compact_trigger_tokens=100_000,
+        recent_messages=1,
+        summary_max_tokens=2048,
+        compaction_model=CompactionModelConfig(
+            model="qwen-summarizer",
+            temperature=0.2,
+            top_p=0.9,
+            max_output_tokens=1024,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        ),
+    )
+    manager = ContextManager(policy)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "1", "type": "function", "function": {"name": "s", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": "res1"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "2", "type": "function", "function": {"name": "s", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "2", "content": "res2"},
+    ]
+    req, recent = manager.build_summary_request(messages, model="eval-thinking-model")
+    assert req["model"] == "qwen-summarizer"
+    assert req["temperature"] == 0.2
+    assert req["top_p"] == 0.9
+    assert req["max_tokens"] == 1024
+    assert req["chat_template_kwargs"] == {"enable_thinking": False}
+    assert len(recent) == 2
