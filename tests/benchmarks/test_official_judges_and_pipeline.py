@@ -13,6 +13,7 @@ from unified_harness.benchmarks import (
     DeepSearchQAAdapter,
     LLMJudgeConfig,
     WideSearchAdapter,
+    XBenchSearchAdapter,
     build_official_judge,
     evaluate,
     grade_saved_responses,
@@ -309,3 +310,44 @@ def test_judge_example_yaml_loads():
     cfg = LLMJudgeConfig.from_yaml(repo_root / "configs" / "judge.example.yaml")
     assert cfg.model == "gpt-4.1-2025-04-14"
     assert cfg.max_output_tokens == 4096
+
+
+def test_xbench_search_samples_raw_query_and_uses_final_answer_for_judging(tmp_path):
+    dataset = tmp_path / "eval.jsonl"
+    rows = [
+        {"id": "101", "query": "问题一", "answer": "正确一"},
+        {"id": "102", "query": "问题二", "answer": "正确二"},
+    ]
+    dataset.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    judge_provider = FakeProvider([
+        _text_resp('{"correct":false,"extracted_final_answer":"其他答案","reasoning":"参考答案只是候选"}'),
+    ])
+    judge, _ = build_official_judge("xbench-search", _judge_cfg(), provider=judge_provider)
+    adapter = XBenchSearchAdapter(judge=judge)
+    records = list(adapter.load(dataset))
+    agent = FakeProvider([
+        _text_resp("最终答案：正确一"),
+        _text_resp("有一个候选是正确二。我的答案是其他答案。"),
+    ])
+    samples = tmp_path / "samples.jsonl"
+    report = evaluate(
+        adapter, records, config=RuntimeConfig(model="fake"), tools=ToolRegistry(),
+        recorder=MemoryEventRecorder(), provider=agent, samples_output=samples,
+    )
+
+    assert [row["judgment"]["score"] for row in report.records] == [1.0, 0.0]
+    assert report.records[0]["judgment"]["method"] == "exact_match"
+    assert len(judge_provider.requests) == 1
+    assert [request["messages"][-1]["content"] for request in agent.requests] == ["问题一", "问题二"]
+
+    # Batch production suffixes the episode id with a rollout index. The
+    # separate sample_id still points to the original benchmark row.
+    saved = load_saved_response_records([samples])[0]
+    saved.update(episode_id="101:1", sample_id="101", rollout_id=1)
+    offline = grade_saved_responses(
+        "xbench-search", dataset_records={r.episode.id: r for r in records},
+        response_records=[saved], judge=judge,
+        judge_model="fake-judge", judge_config_hash="test",
+    )
+    assert offline["records"][0]["episode_id"] == "101:1"
+    assert offline["summary"]["matched"] == 1

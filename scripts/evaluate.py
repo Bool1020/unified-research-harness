@@ -13,6 +13,7 @@ from unified_harness.benchmarks import (
     DeepSearchQAAdapter,
     LLMJudgeConfig,
     WideSearchAdapter,
+    XBenchSearchAdapter,
     build_official_judge,
     evaluate,
 )
@@ -21,7 +22,12 @@ from unified_harness.runtime import JsonlEventRecorder, RuntimeConfig, provider_
 from unified_harness.tools import tools_from_yaml
 
 
-ADAPTERS = {"browsecomp": BrowseCompAdapter, "deepsearchqa": DeepSearchQAAdapter, "widesearch": WideSearchAdapter}
+ADAPTERS = {
+    "browsecomp": BrowseCompAdapter,
+    "deepsearchqa": DeepSearchQAAdapter,
+    "widesearch": WideSearchAdapter,
+    "xbench-search": XBenchSearchAdapter,
+}
 
 
 def main() -> int:

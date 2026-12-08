@@ -12,13 +12,19 @@ from unified_harness.benchmarks import (
     DeepSearchQAAdapter,
     LLMJudgeConfig,
     WideSearchAdapter,
+    XBenchSearchAdapter,
     build_official_judge,
     grade_saved_responses,
     load_saved_response_records,
 )
 
 
-ADAPTERS = {"browsecomp": BrowseCompAdapter, "deepsearchqa": DeepSearchQAAdapter, "widesearch": WideSearchAdapter}
+ADAPTERS = {
+    "browsecomp": BrowseCompAdapter,
+    "deepsearchqa": DeepSearchQAAdapter,
+    "widesearch": WideSearchAdapter,
+    "xbench-search": XBenchSearchAdapter,
+}
 
 
 def main() -> int:
