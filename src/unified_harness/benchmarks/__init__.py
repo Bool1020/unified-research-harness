@@ -16,6 +16,7 @@ from .llm_judge import (
 )
 from .widesearch import WideSearchAdapter
 from .widesearch_grader import WideSearchJudgeClient, WideSearchJudgeConfig, grade_widesearch_response
+from .xbench_search import XBenchSearchAdapter
 
 __all__ = [
     "BROWSECOMP_GRADER_TEMPLATE", "BenchmarkAdapter", "BenchmarkRecord",
@@ -23,6 +24,6 @@ __all__ = [
     "DEEPSEARCHQA_GRADER_TEMPLATE", "DeepSearchQAAdapter", "DeepSearchQALLMJudge",
     "EvaluationReport", "JsonlSink", "LLMJudgeClient", "LLMJudgeConfig",
     "WideSearchAdapter", "WideSearchJudgeClient", "WideSearchJudgeConfig", "WideSearchLLMJudge",
-    "build_official_judge", "evaluate", "grade_saved_responses", "grade_widesearch_response",
+    "XBenchSearchAdapter", "build_official_judge", "evaluate", "grade_saved_responses", "grade_widesearch_response",
     "load_saved_response_records", "summarize_judgments",
 ]

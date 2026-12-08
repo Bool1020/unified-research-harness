@@ -14,7 +14,7 @@ The runtime retains the core behavior of [`InternScience/ResearchHarness@72e8a44
 - Stateless replay of encrypted GPT reasoning items through the Responses API.
 - Per-call and episode-total `reasoning_tokens` accounting.
 - Append-only JSONL events containing exact requests, raw responses, tool calls, retries, usage, and context revisions.
-- BrowseComp, DeepSearchQA, and WideSearch adapters.
+- BrowseComp, DeepSearchQA, WideSearch, and xbench-DeepSearch adapters.
 - Step-level and episode-level SFT export with trajectory validation.
 - Parallel workers, deterministic sharding, multiple rollouts, and SQLite-backed resume.
 - A reserved final turn that disables tools and converts collected evidence into an answer.
@@ -157,7 +157,7 @@ python scripts/evaluate.py BENCHMARK DATASET.jsonl \
   --output runs/evaluation-report.json
 ```
 
-`BENCHMARK` is one of `browsecomp`, `deepsearchqa`, or `widesearch`.
+`BENCHMARK` is one of `browsecomp`, `deepsearchqa`, `widesearch`, or `xbench-search`.
 
 For WideSearch, use the larger-budget 64K configuration:
 
@@ -170,6 +170,38 @@ python scripts/evaluate.py widesearch DATASET.jsonl \
 ```
 
 `--sample-id` selects one record by ID and `--limit N` caps the number of records, which is useful before starting a full benchmark run.
+
+### Sample and grade xbench-DeepSearch
+
+Download and decrypt the official CSV locally. Use `--release 2505` for the original set,
+or `--csv PATH` to convert a local copy of an official encrypted CSV.
+
+```bash
+python scripts/prepare_xbench_search.py --release 2510
+
+python scripts/evaluate.py xbench-search benchmarks/xbench-search/2510/eval.jsonl \
+  --config configs/runtime.yaml --limit 3 --skip-judge --sample-workers 2 \
+  --events runs/xbench-2510-events.jsonl --output runs/xbench-2510.json
+
+python scripts/grade_benchmark.py xbench-search \
+  --dataset benchmarks/xbench-search/2510/eval.jsonl \
+  --responses runs/xbench-2510.samples.jsonl \
+  --judge-config configs/judge.example.yaml --judge-workers 2 \
+  --output runs/xbench-2510-graded.json
+```
+
+Configure the judge model and credentials in the judge YAML before grading.
+For scoring during evaluation, replace `--skip-judge` with `--judge-config` and
+the path to that YAML. The adapter sends the original question to the agent and
+compares the final answer with the reference. An exact labeled answer can be
+graded locally; otherwise it uses the configured semantic judge. The public
+xbench implementation used Gemini 2.0 Flash. Record the selected judge model
+when comparing results.
+
+For production rollouts, pass the answer-free `queries.jsonl` from the same
+output directory to `produce.py`. Pass `--samples-output` to save responses
+that `grade_benchmark.py` can join back to the benchmark by sample ID.
+Keep decrypted datasets and reports containing benchmark text local.
 
 ### Grade WideSearch with the official table protocol
 
