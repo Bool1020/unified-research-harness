@@ -50,15 +50,24 @@ def python_tool(
                 "python -m pip install -e '.[sandbox]'"
             ) from exc
 
+        # 显式传入 request_timeout 防止阿里云 E2B 沙箱网络静默挂死导致线程永久阻塞
+        exec_timeout = float(timeout) if timeout is not None else 120.0
+        create_req_timeout = min(30.0, max(10.0, exec_timeout))
+        run_req_timeout = exec_timeout + 15.0
         sandbox = Sandbox.create(
             template=template,
             api_key=api_key,
             api_url=api_url,
             domain=domain,
             timeout=sandbox_timeout_seconds,
+            request_timeout=create_req_timeout,
         )
         try:
-            execution = sandbox.run_code(code, timeout=timeout)
+            execution = sandbox.run_code(
+                code,
+                timeout=exec_timeout,
+                request_timeout=run_req_timeout,
+            )
             stdout = _stream_text(getattr(getattr(execution, "logs", None), "stdout", None))
             stderr = _stream_text(getattr(getattr(execution, "logs", None), "stderr", None))
             result_text = getattr(execution, "text", None)
@@ -82,8 +91,11 @@ def python_tool(
                 "stderr": stderr[-max_output_chars:],
             }
         finally:
-            # Destroy instead of pausing so idle sandboxes cannot keep billing.
-            sandbox.kill()
+            # 销毁沙箱同样限制超时并吞掉清理异常，避免退出阶段再次卡死
+            try:
+                sandbox.kill(request_timeout=15.0)
+            except Exception:
+                pass
 
     def run_python(code: str, _timeout: float | None = None) -> dict:
         if provider == "alibaba":
