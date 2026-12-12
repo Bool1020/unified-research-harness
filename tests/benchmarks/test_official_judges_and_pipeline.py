@@ -307,5 +307,34 @@ def test_widesearch_online_pipeline_and_concurrent_offline_regrade_with_resume(t
 def test_judge_example_yaml_loads():
     repo_root = Path(__file__).resolve().parents[2]
     cfg = LLMJudgeConfig.from_yaml(repo_root / "configs" / "judge.example.yaml")
-    assert cfg.model == "gpt-4.1-2025-04-14"
-    assert cfg.max_output_tokens == 4096
+    assert cfg.model == "gpt-6.1-terra"
+    assert cfg.api_protocol == "responses"
+    assert cfg.temperature is None
+    assert cfg.timeout_seconds is None
+    assert cfg.max_output_tokens == 16384
+    assert cfg.extra_body == {"reasoning": {"effort": "medium"}}
+
+    ws_cfg = LLMJudgeConfig.from_yaml(repo_root / "configs" / "judge.widesearch.yaml")
+    assert ws_cfg.model == "gpt-6.1-terra"
+    assert ws_cfg.api_protocol == "responses"
+    assert ws_cfg.temperature is None
+    assert ws_cfg.timeout_seconds is None
+    assert ws_cfg.max_output_tokens == 16384
+    assert ws_cfg.extra_body == {"reasoning": {"effort": "medium"}}
+
+    # 温度设为 None 时请求体中不应包含 temperature 字段，超时设为 None 时透传 timeout=None
+    from unified_harness.benchmarks.llm_judge import LLMJudgeClient
+    from unified_harness.benchmarks.widesearch_grader import WideSearchJudgeClient, WideSearchJudgeConfig
+
+    provider = FakeProvider([_text_resp('{"ok": true}')])
+    client = LLMJudgeClient(cfg, provider=provider)
+    client.text_call("judge prompt", kind="test")
+    assert "temperature" not in provider.requests[0]
+    assert provider.timeouts == [None]
+
+    ws_provider = FakeProvider([_text_resp('{"ok": true}')])
+    ws_direct = WideSearchJudgeConfig.from_yaml(repo_root / "configs" / "judge.widesearch.yaml")
+    ws_client = WideSearchJudgeClient(ws_direct, provider=ws_provider)
+    ws_client.json_call("ws judge prompt", kind="test")
+    assert "temperature" not in ws_provider.requests[0]
+    assert ws_provider.timeouts == [None]

@@ -17,7 +17,7 @@ class GuidanceCallConfig:
     api_protocol: str = "chat_completions"
     temperature: float = 0.0
     max_output_tokens: int = 2_048
-    timeout_seconds: float = 120.0
+    timeout_seconds: float | None = None
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     extra_body: dict[str, Any] = field(default_factory=dict)
 
@@ -26,7 +26,7 @@ class GuidanceCallConfig:
             raise ValueError("guidance model, endpoint, and api_key_env are required")
         if self.api_protocol not in {"chat_completions", "responses"}:
             raise ValueError("unsupported guidance api_protocol")
-        if self.max_output_tokens < 1 or self.timeout_seconds <= 0:
+        if self.max_output_tokens < 1 or (self.timeout_seconds is not None and self.timeout_seconds <= 0):
             raise ValueError("invalid guidance request budget")
 
     @classmethod
@@ -42,7 +42,6 @@ class ExperimentConfig:
     method: str
     artifact_root: str
     expected_effort: str | None = None
-    tool_registry_version: str | None = None
     reminder_role: str = "system"
     max_guided_candidates: int = 3
     controller: GuidanceCallConfig | None = None

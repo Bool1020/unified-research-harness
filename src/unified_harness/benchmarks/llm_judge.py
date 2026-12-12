@@ -85,9 +85,9 @@ class LLMJudgeConfig:
     endpoint: str
     api_key_env: str = "OPENAI_API_KEY"
     api_protocol: str = "chat_completions"
-    temperature: float = 0.0
+    temperature: float | None = 0.0
     max_output_tokens: int = 4_096
-    timeout_seconds: float = 300.0
+    timeout_seconds: float | None = None
     retry: RetryPolicy = field(
         default_factory=lambda: RetryPolicy(
             max_attempts=6,
@@ -102,7 +102,7 @@ class LLMJudgeConfig:
             raise ValueError("judge model, endpoint, and api_key_env must not be empty")
         if self.api_protocol not in {"chat_completions", "responses"}:
             raise ValueError("judge api_protocol must be 'chat_completions' or 'responses'")
-        if self.max_output_tokens < 1 or self.timeout_seconds <= 0:
+        if self.max_output_tokens < 1 or (self.timeout_seconds is not None and self.timeout_seconds <= 0):
             raise ValueError("judge max_output_tokens and timeout_seconds must be positive")
 
     @classmethod
@@ -151,13 +151,14 @@ class LLMJudgeClient:
 
     def text_call(self, prompt: str, *, kind: str) -> str:
         # Judge 请求不涉及工具调用，不发送空 tools 字段以兼容所有 OpenAI/vLLM 网关
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": self.config.temperature,
             "max_tokens": self.config.max_output_tokens,
             **self.config.extra_body,
         }
+        if self.config.temperature is not None:
+            payload["temperature"] = self.config.temperature
         prompt_hash = sha256(prompt.encode("utf-8")).hexdigest()
         for attempt in range(1, self.config.retry.max_attempts + 1):
             self.accounting.record_call()
@@ -532,14 +533,26 @@ def summarize_judgments(benchmark: str, records: Sequence[dict[str, Any]]) -> di
 
 
 def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, Any]]:
-    """Load saved evaluation responses from either report JSON files or incremental JSONL files."""
+    """从评测报告 JSON、增量采样 JSONL 或精简轨迹 JSONL(.gz) 加载待评测回答记录。"""
+    from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory
+    import gzip
+
+    def _from_compact(rec: dict[str, Any], source: str) -> dict[str, Any]:
+        term, started_ep = rec.get("terminal") or {}, (rec.get("started") or {}).get("episode") or {}
+        meta = {**(started_ep.get("metadata") or {}), **(term.get("metadata") if isinstance(term.get("metadata"), dict) else {})}
+        return {
+            "episode_id": rec.get("episode_id"), "status": rec.get("status"),
+            "answer": term.get("final_response"), "runtime_config_hash": rec.get("runtime_config_hash"),
+            "metadata": meta, "source": source,
+        }
+
     loaded: list[dict[str, Any]] = []
     for raw_path in paths:
         path = Path(raw_path)
-        text = path.read_text(encoding="utf-8").strip()
+        text = (gzip.open(path, "rt", encoding="utf-8").read() if path.suffix == ".gz" else path.read_text(encoding="utf-8")).strip()
         if not text:
             continue
-        # 优先按完整 JSON 报告解析；若失败则按逐行 JSONL 采样落盘文件解析
+        # 优先按完整 JSON 解析；若失败则按逐行 JSONL 采样记录或精简轨迹解析
         try:
             payload = json.loads(text)
         except json.JSONDecodeError:
@@ -554,17 +567,27 @@ def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, A
                         "source": str(path),
                         "runtime_config_hash": record.get("runtime_config_hash") or config_hash,
                     })
+        elif isinstance(payload, dict) and is_compact_trajectory(payload):
+            loaded.append(_from_compact(payload, str(path)))
         elif isinstance(payload, dict) and "episode_id" in payload:
             loaded.append({**payload, "source": str(path)})
         else:
-            for line_number, line in enumerate(text.splitlines(), 1):
+            compact_batch: list[dict[str, Any]] = []
+            other_batch: list[dict[str, Any]] = []
+            for line_number, line in enumerate(text.split("\n"), 1):
                 stripped = line.strip()
                 if not stripped:
                     continue
                 row = json.loads(stripped)
                 if not isinstance(row, dict):
                     raise ValueError(f"{path}:{line_number}: expected JSON object")
-                loaded.append({**row, "source": str(path)})
+                if is_compact_trajectory(row):
+                    compact_batch.append(row)
+                else:
+                    other_batch.append({**row, "source": str(path)})
+            for rec in deduplicate_trajectories(compact_batch):
+                loaded.append(_from_compact(rec, str(path)))
+            loaded.extend(other_batch)
     return loaded
 
 

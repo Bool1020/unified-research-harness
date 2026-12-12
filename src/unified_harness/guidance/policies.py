@@ -93,9 +93,10 @@ def _call(provider: ModelProvider, config: GuidanceCallConfig, prompt: str) -> d
         try:
             response = provider.complete(deepcopy(request), timeout=config.timeout_seconds)
             return {
-                "request": request, "provider_request": response.request_payload or request,
-                "raw_response": response.raw_response, "response": response.message,
-                "usage": response.usage, "attempt": attempt, "parsed": _json_content(response.message),
+                "response": response.message,
+                "usage": response.usage,
+                "attempt": attempt,
+                "parsed": _json_content(response.message),
             }
         except Exception as exc:
             retryable = exc.retryable if isinstance(exc, ProviderError) else isinstance(exc, (TimeoutError, ConnectionError))
@@ -127,9 +128,6 @@ class TeacherPrefixOnlyPolicy(NoGuidancePolicy):
             raise ValueError("teacher artifact episode_id does not match episode")
         if self.artifact.get("query") != episode.query:
             raise ValueError("teacher artifact query does not match episode")
-        artifact_version = self.artifact.get("tool_registry_version")
-        if self.experiment.tool_registry_version and artifact_version != self.experiment.tool_registry_version:
-            raise ValueError("teacher artifact tool registry version mismatch")
         if self.experiment.expected_effort and self.artifact.get("expected_effort") != self.experiment.expected_effort:
             raise ValueError("teacher artifact effort mismatch")
         prefix = deepcopy(self.artifact.get("prefix_messages") or [])

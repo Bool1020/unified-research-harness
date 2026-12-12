@@ -4,34 +4,35 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
+from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory, load_trajectories
 from unified_harness.schemas.sft import ValidationResult
 
 
 _FALLBACK_MARKERS = ("<tool_call", "<function_call", "<tool ")
 
 
+def unwrap_trajectory(trajectory_or_list: dict[str, Any] | Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    if is_compact_trajectory(trajectory_or_list):
+        return trajectory_or_list
+    if isinstance(trajectory_or_list, dict):
+        return None
+    rows = [r for r in trajectory_or_list if is_compact_trajectory(r)]
+    return deduplicate_trajectories(rows)[-1] if rows else None
+
+
 def load_events(path: str | Path) -> list[dict[str, Any]]:
-    rows = []
-    with Path(path).open(encoding="utf-8") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if line.strip():
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError(f"line {line_number}: event is not an object")
-                rows.append(row)
-    return rows
+    return load_trajectories(path, deduplicate=True)
 
 
 def group_events(events: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
-        grouped.setdefault(str(event.get("episode_id", "")), []).append(event)
-    for rows in grouped.values():
-        rows.sort(key=lambda row: int(row.get("sequence", 0)))
-    return grouped
+    return {str(traj.get("episode_id", "")): [traj] for traj in deduplicate_trajectories(events)}
 
 
-def validate_episode(events: list[dict[str, Any]]) -> ValidationResult:
+def validate_episode(events: list[dict[str, Any]] | dict[str, Any]) -> ValidationResult:
+    traj = unwrap_trajectory(events)
+    if traj is None:
+        return ValidationResult(False, False, ["EMPTY_EPISODE"], ["no trajectory"])
+
     reasons: list[str] = []
     details: list[str] = []
 
@@ -40,104 +41,84 @@ def validate_episode(events: list[dict[str, Any]]) -> ValidationResult:
             reasons.append(code)
         details.append(detail)
 
-    if not events:
-        return ValidationResult(False, False, ["EMPTY_EPISODE"], ["no events"])
-    sequences = [event.get("sequence") for event in events]
-    if sequences != list(range(1, len(events) + 1)):
-        reject("EVENT_SEQUENCE", "event sequence is not contiguous from one")
-    hashes = {event.get("runtime_config_hash") for event in events}
-    if len(hashes) != 1 or None in hashes:
-        reject("CONFIG_HASH_MISMATCH", "events do not share one runtime_config_hash")
-    terminals = [event for event in events if event.get("event_type") in {"episode_finished", "episode_failed"}]
-    if len(terminals) != 1:
-        reject("TERMINAL_STATE", f"expected one terminal event, found {len(terminals)}")
-    elif terminals[0].get("status") != "succeeded":
-        reject("UNSUCCESSFUL_EPISODE", str(terminals[0].get("error") or terminals[0].get("status")))
-    if any(event.get("event_type") == "native_fc_rejected" for event in events):
+    if not traj.get("runtime_config_hash"):
+        reject("CONFIG_HASH_MISMATCH", "missing runtime_config_hash")
+    terminal = traj.get("terminal")
+    if not isinstance(terminal, dict):
+        reject("TERMINAL_STATE", "missing terminal record")
+    elif traj.get("status") != "succeeded":
+        reject("UNSUCCESSFUL_EPISODE", str(traj.get("error") or traj.get("status")))
+
+    other_events = traj.get("other_events") or []
+    if any(ev.get("event_type") == "native_fc_rejected" for ev in other_events):
         reject("TEXT_TOOL_FALLBACK", "native structured tool calling gate rejected the episode")
-    if any(event.get("event_type") == "budget_exhausted" for event in events):
+    if any(ev.get("event_type") == "budget_exhausted" for ev in other_events):
         reject("TRUNCATED", "a runtime budget was exhausted")
 
-    calls: dict[str, str] = {}
-    finished: dict[str, int] = {}
-    for event in events:
-        if event.get("event_type") == "llm_call" and event.get("call_kind") == "agent":
-            request = event.get("request")
-            response = event.get("response")
-            # 无工具请求允许省略 tools 字段；若显式携带则必须为列表
-            if (
-                not isinstance(request, dict)
-                or not isinstance(request.get("messages"), list)
-                or ("tools" in request and not isinstance(request.get("tools"), list))
-            ):
-                reject("MALFORMED_LLM_CALL", "request must preserve messages and valid tools")
-            if event.get("accepted") and not isinstance(response, dict):
-                reject("MALFORMED_LLM_CALL", "accepted call has no canonical response")
+    segments = traj.get("segments") or []
+    seen_call_ids: set[str] = set()
+    for step in traj.get("steps") or []:
+        if step.get("call_kind") != "agent" or not step.get("accepted"):
+            continue
+        seg_idx = step.get("segment_idx")
+        in_end = step.get("input_msg_end")
+        if not isinstance(seg_idx, int) or not (0 <= seg_idx < len(segments)) or not isinstance(in_end, int):
+            reject("MALFORMED_LLM_CALL", "invalid step segment slice")
+            continue
+        seg_msgs = segments[seg_idx].get("messages") or []
+        resp = (
+            seg_msgs[step["response_msg_idx"]]
+            if isinstance(step.get("response_msg_idx"), int) and step["response_msg_idx"] < len(seg_msgs)
+            else step.get("response_inline")
+        )
+        if not isinstance(resp, dict):
+            reject("MALFORMED_LLM_CALL", "accepted call has no canonical response")
+            continue
+        content = resp.get("content")
+        tcalls = resp.get("tool_calls") or []
+        if not tcalls and isinstance(content, str) and any(m in content.casefold() for m in _FALLBACK_MARKERS):
+            reject("TEXT_TOOL_FALLBACK", "tool-like markup appeared without structured tool_calls")
+        expected_ids: list[str] = []
+        for call in tcalls:
+            cid = str(call.get("id") or "")
+            fn = call.get("function") or {}
+            if not cid or not fn.get("name"):
+                reject("MALFORMED_TOOL_CALL", "tool call is missing id or function name")
                 continue
-            # Rejected guided candidates are preserved for audit, but their
-            # proposed tool calls were deliberately never executed.
-            if not event.get("accepted"):
-                continue
-            if not isinstance(response, dict):
-                continue
-            content = response.get("content")
-            if (
-                not response.get("tool_calls")
-                and isinstance(content, str)
-                and any(marker in content.casefold() for marker in _FALLBACK_MARKERS)
-            ):
-                reject("TEXT_TOOL_FALLBACK", "tool-like markup appeared without structured tool_calls")
-            raw = event.get("raw_response") or {}
-            raw_choices = raw.get("choices") if isinstance(raw, dict) else None
-            if isinstance(raw_choices, list) and raw_choices:
-                raw_message = raw_choices[0].get("message") or {}
-                raw_reasoning = raw_message.get("reasoning_content", raw_message.get("reasoning"))
-                if raw_reasoning is not None and response.get("reasoning_content") != raw_reasoning:
-                    reject("REASONING_MISMATCH", f"reasoning changed at sequence {event.get('sequence')}")
-            raw_output = raw.get("output") if isinstance(raw, dict) else None
-            if isinstance(raw_output, list) and response.get("response_items") != raw_output:
-                reject("REASONING_MISMATCH", f"Responses output items changed at sequence {event.get('sequence')}")
-            for call in response.get("tool_calls") or []:
-                call_id = str(call.get("id") or "")
-                function = call.get("function") or {}
-                if not call_id or not function.get("name"):
-                    reject("MALFORMED_TOOL_CALL", "tool call is missing id or function name")
-                    continue
-                if call_id in calls:
-                    reject("DUPLICATE_TOOL_CALL_ID", call_id)
-                calls[call_id] = str(function.get("name"))
-                try:
-                    arguments = function.get("arguments", "{}")
-                    parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
-                    if not isinstance(parsed, dict):
-                        raise ValueError("not an object")
-                except (json.JSONDecodeError, ValueError) as exc:
-                    reject("INVALID_TOOL_ARGUMENTS", f"{call_id}: {exc}")
-        elif event.get("event_type") == "tool_finished":
-            call_id = str(event.get("tool_call_id") or "")
-            finished[call_id] = finished.get(call_id, 0) + 1
+            if cid in seen_call_ids or cid in expected_ids:
+                reject("DUPLICATE_TOOL_CALL_ID", cid)
+            seen_call_ids.add(cid)
+            expected_ids.append(cid)
+            try:
+                args = fn.get("arguments", "{}")
+                parsed = json.loads(args) if isinstance(args, str) else args
+                if not isinstance(parsed, dict):
+                    raise ValueError("not an object")
+            except (json.JSONDecodeError, ValueError) as exc:
+                reject("INVALID_TOOL_ARGUMENTS", f"{cid}: {exc}")
+        if expected_ids:
+            cursor = int(step.get("response_msg_idx", in_end)) + 1
+            paired: dict[str, int] = {}
+            while cursor < len(seg_msgs) and seg_msgs[cursor].get("role") == "tool":
+                tcid = str(seg_msgs[cursor].get("tool_call_id") or "")
+                paired[tcid] = paired.get(tcid, 0) + 1
+                cursor += 1
+            for cid in expected_ids:
+                if paired.get(cid, 0) != 1:
+                    reject("TOOL_PAIRING", f"{cid} has {paired.get(cid, 0)} tool results")
 
-    for call_id in calls:
-        count = finished.get(call_id, 0)
-        if count != 1:
-            reject("TOOL_PAIRING", f"{call_id} has {count} tool results")
-    for call_id in finished:
-        if call_id not in calls:
-            reject("ORPHAN_TOOL_RESULT", call_id)
+    if isinstance(terminal, dict) and segments:
+        r_seg = terminal.get("result_segment_idx")
+        r_end = terminal.get("result_msg_end")
+        msgs = segments[r_seg]["messages"] if isinstance(r_seg, int) and 0 <= r_seg < len(segments) else segments[-1]["messages"]
+        final_msgs = msgs[:r_end] if isinstance(r_end, int) else msgs
+        _validate_role_order(final_msgs, reject)
 
-    if len(terminals) == 1:
-        result = terminals[0].get("result") or {}
-        terminal_messages = result.get("messages") if isinstance(result, dict) else None
-        if isinstance(terminal_messages, list):
-            _validate_role_order(terminal_messages, reject)
-
-    revisions = [event for event in events if event.get("event_type") == "context_revision" and event.get("status") == "ok"]
     episode_reasons = list(reasons)
-    if revisions:
+    if len(segments) > 1 or any(seg.get("compaction") for seg in segments):
         episode_reasons.append("CONTEXT_REVISION")
         details.append("full-episode export is forbidden after context revision")
 
-    # Step samples remain faithful across compaction because each request is captured.
     return ValidationResult(not reasons, not episode_reasons, episode_reasons, details)
 
 
