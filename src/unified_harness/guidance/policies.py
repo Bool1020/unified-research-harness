@@ -93,9 +93,10 @@ def _call(provider: ModelProvider, config: GuidanceCallConfig, prompt: str) -> d
         try:
             response = provider.complete(deepcopy(request), timeout=config.timeout_seconds)
             return {
-                "request": request, "provider_request": response.request_payload or request,
-                "raw_response": response.raw_response, "response": response.message,
-                "usage": response.usage, "attempt": attempt, "parsed": _json_content(response.message),
+                "response": response.message,
+                "usage": response.usage,
+                "attempt": attempt,
+                "parsed": _json_content(response.message),
             }
         except Exception as exc:
             retryable = exc.retryable if isinstance(exc, ProviderError) else isinstance(exc, (TimeoutError, ConnectionError))
