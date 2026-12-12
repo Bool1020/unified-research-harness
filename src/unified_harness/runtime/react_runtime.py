@@ -15,6 +15,7 @@ from .model_adapter import ModelProvider, ProviderError, ProviderResponse, provi
 from .policy import CandidateAssessment, CandidateResolution, EpisodePolicy, NoGuidancePolicy, RuntimeSnapshot, TurnPlan
 from .recorder import EventRecorder
 from .tool_registry import ToolRegistry
+from .trajectory_codec import extract_resume_state, is_compact_trajectory
 
 
 _FALLBACK_PATTERN = re.compile(r"<\s*(tool_call|function_call|tool)\b", re.IGNORECASE)
@@ -85,6 +86,7 @@ def run_episode(
     policy: EpisodePolicy | None = None,
     *,
     compaction_provider: ModelProvider | None = None,
+    resume_state: dict[str, Any] | None = None,
 ) -> EpisodeResult:
     """Run the repository's single ReAct loop with an optional external policy."""
     if tools.version != config.tool_registry_version:
@@ -233,17 +235,42 @@ def run_episode(
         return result
 
     try:
+        resolved_resume = resume_state
+        if resolved_resume is not None and is_compact_trajectory(resolved_resume):
+            resolved_resume = extract_resume_state(resolved_resume)
+
         emit("episode_started", episode={"id": episode.id, "query": episode.query, "metadata": episode.metadata})
-        bootstrap = policy.bootstrap(episode, deepcopy(base_messages), deepcopy(tools.schemas()))
-        copied_turns, copied_tools, copied_ids = _validate_bootstrap(base_messages, bootstrap.messages)
-        if copied_turns != bootstrap.copied_turns or copied_tools != bootstrap.copied_tool_calls:
-            raise ValueError("policy bootstrap declared counts do not match its messages")
-        messages = deepcopy(bootstrap.messages)
-        turns, tool_count, seen_tool_ids = copied_turns, copied_tools, copied_ids
-        emit(
-            "policy_bootstrap", copied_turns=copied_turns, copied_tool_calls=copied_tools,
-            audit=bootstrap.audit, messages=messages,
-        )
+        if resolved_resume is not None:
+            # 从既有轨迹检查点接续执行，保留已完成历史消息、轮次、工具调用与压缩状态
+            messages = deepcopy(resolved_resume["messages"])
+            turns = int(resolved_resume.get("turns", 0))
+            tool_count = int(resolved_resume.get("tool_count", 0))
+            seen_tool_ids = {str(item) for item in (resolved_resume.get("seen_tool_ids") or [])}
+            revision = int(resolved_resume.get("revision", 0))
+            for key in usage:
+                usage[key] = int((resolved_resume.get("usage") or {}).get(key, 0) or 0)
+            last_input_tokens = resolved_resume.get("last_input_tokens")
+            last_output_tokens = resolved_resume.get("last_output_tokens")
+            emit(
+                "episode_resumed",
+                resumed_turns=turns,
+                resumed_tool_calls=tool_count,
+                resumed_revision=revision,
+                message_count=len(messages),
+                prior_runtime_config_hash=resolved_resume.get("prior_runtime_config_hash"),
+                prefix_events=deepcopy(resolved_resume.get("prefix_events")),
+            )
+        else:
+            bootstrap = policy.bootstrap(episode, deepcopy(base_messages), deepcopy(tools.schemas()))
+            copied_turns, copied_tools, copied_ids = _validate_bootstrap(base_messages, bootstrap.messages)
+            if copied_turns != bootstrap.copied_turns or copied_tools != bootstrap.copied_tool_calls:
+                raise ValueError("policy bootstrap declared counts do not match its messages")
+            messages = deepcopy(bootstrap.messages)
+            turns, tool_count, seen_tool_ids = copied_turns, copied_tools, copied_ids
+            emit(
+                "policy_bootstrap", copied_turns=copied_turns, copied_tool_calls=copied_tools,
+                audit=bootstrap.audit, messages=messages,
+            )
 
         while turns < config.max_turns:
             if _remaining_time(started, config) <= 0:

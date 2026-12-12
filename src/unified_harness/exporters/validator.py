@@ -1,37 +1,73 @@
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 from typing import Any, Iterable
 
+from unified_harness.runtime.trajectory_codec import (
+    deduplicate_trajectories,
+    expand_compact_trajectory,
+    is_compact_trajectory,
+)
 from unified_harness.schemas.sft import ValidationResult
 
 
 _FALLBACK_MARKERS = ("<tool_call", "<function_call", "<tool ")
 
 
-def load_events(path: str | Path) -> list[dict[str, Any]]:
-    rows = []
-    with Path(path).open(encoding="utf-8") as stream:
+def normalize_episode_events(events: dict[str, Any] | Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """兼容传入单条 compact-trajectory-v1 字典、紧凑轨迹列表或标准事件列表，统一返回标准事件列表。"""
+    if isinstance(events, dict):
+        return expand_compact_trajectory(events) if is_compact_trajectory(events) else [events]
+    rows = list(events)
+    if not rows:
+        return []
+    compact_rows = [row for row in rows if is_compact_trajectory(row)]
+    if not compact_rows:
+        return rows
+    raw_rows = [row for row in rows if not is_compact_trajectory(row)]
+    expanded: list[dict[str, Any]] = []
+    for rec in deduplicate_trajectories(compact_rows):
+        expanded.extend(expand_compact_trajectory(rec))
+    return expanded + raw_rows
+
+
+def load_events(path: str | Path, *, deduplicate: bool = True) -> list[dict[str, Any]]:
+    source = Path(path)
+    compact_rows: list[dict[str, Any]] = []
+    raw_rows: list[dict[str, Any]] = []
+    opener = (lambda p: gzip.open(p, "rt", encoding="utf-8")) if source.suffix == ".gz" else (lambda p: p.open(encoding="utf-8"))
+    with opener(source) as stream:
         for line_number, line in enumerate(stream, 1):
             if line.strip():
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError(f"line {line_number}: event is not an object")
-                rows.append(row)
-    return rows
+                if is_compact_trajectory(row):
+                    compact_rows.append(row)
+                else:
+                    raw_rows.append(row)
+    if compact_rows:
+        selected = deduplicate_trajectories(compact_rows) if deduplicate else compact_rows
+        expanded: list[dict[str, Any]] = []
+        for rec in selected:
+            expanded.extend(expand_compact_trajectory(rec))
+        return expanded + raw_rows
+    return raw_rows
 
 
 def group_events(events: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
+    for event in normalize_episode_events(events):
         grouped.setdefault(str(event.get("episode_id", "")), []).append(event)
     for rows in grouped.values():
         rows.sort(key=lambda row: int(row.get("sequence", 0)))
     return grouped
 
 
-def validate_episode(events: list[dict[str, Any]]) -> ValidationResult:
+def validate_episode(events: list[dict[str, Any]] | dict[str, Any]) -> ValidationResult:
+    events = normalize_episode_events(events)
     reasons: list[str] = []
     details: list[str] = []
 

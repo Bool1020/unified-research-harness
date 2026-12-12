@@ -532,14 +532,37 @@ def summarize_judgments(benchmark: str, records: Sequence[dict[str, Any]]) -> di
 
 
 def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, Any]]:
-    """Load saved evaluation responses from either report JSON files or incremental JSONL files."""
+    """Load saved evaluation responses from report JSON, incremental samples JSONL, or compact trajectory JSONL."""
+    from unified_harness.runtime.trajectory_codec import deduplicate_trajectories, is_compact_trajectory
+    import gzip
+
+    def _normalize_compact(rec: dict[str, Any], source: str) -> dict[str, Any]:
+        term = rec.get("terminal") or {}
+        started_ep = ((rec.get("started") or {}).get("episode") or {})
+        meta = dict(started_ep.get("metadata") or {})
+        if isinstance(term.get("metadata"), dict):
+            meta.update(term["metadata"])
+        return {
+            "episode_id": rec.get("episode_id"),
+            "status": rec.get("status"),
+            "answer": term.get("final_response"),
+            "runtime_config_hash": rec.get("runtime_config_hash"),
+            "metadata": meta,
+            "source": source,
+        }
+
     loaded: list[dict[str, Any]] = []
     for raw_path in paths:
         path = Path(raw_path)
-        text = path.read_text(encoding="utf-8").strip()
+        raw_text = (
+            gzip.open(path, "rt", encoding="utf-8").read()
+            if path.suffix == ".gz"
+            else path.read_text(encoding="utf-8")
+        )
+        text = raw_text.strip()
         if not text:
             continue
-        # 优先按完整 JSON 报告解析；若失败则按逐行 JSONL 采样落盘文件解析
+        # 优先按完整 JSON 报告解析；若失败则按逐行 JSONL（采样文件或紧凑轨迹文件）解析
         try:
             payload = json.loads(text)
         except json.JSONDecodeError:
@@ -554,17 +577,28 @@ def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, A
                         "source": str(path),
                         "runtime_config_hash": record.get("runtime_config_hash") or config_hash,
                     })
+        elif isinstance(payload, dict) and is_compact_trajectory(payload):
+            loaded.append(_normalize_compact(payload, str(path)))
         elif isinstance(payload, dict) and "episode_id" in payload:
             loaded.append({**payload, "source": str(path)})
         else:
-            for line_number, line in enumerate(text.splitlines(), 1):
+            compact_batch: list[dict[str, Any]] = []
+            other_batch: list[dict[str, Any]] = []
+            for line_number, line in enumerate(text.split("\n"), 1):
                 stripped = line.strip()
                 if not stripped:
                     continue
                 row = json.loads(stripped)
                 if not isinstance(row, dict):
                     raise ValueError(f"{path}:{line_number}: expected JSON object")
-                loaded.append({**row, "source": str(path)})
+                if is_compact_trajectory(row):
+                    compact_batch.append(row)
+                else:
+                    other_batch.append({**row, "source": str(path)})
+            if compact_batch:
+                for rec in deduplicate_trajectories(compact_batch):
+                    loaded.append(_normalize_compact(rec, str(path)))
+            loaded.extend(other_batch)
     return loaded
 
 

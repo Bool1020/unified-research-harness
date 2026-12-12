@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from unified_harness.exporters.validator import normalize_episode_events
+
 
 def _contains_encrypted(value: Any) -> bool:
     if isinstance(value, dict):
@@ -36,9 +38,10 @@ def _response_id(event: dict[str, Any]) -> str | None:
 
 
 def build_teacher_artifact(
-    events: list[dict[str, Any]], *, expected_effort: str | None = None,
+    events: list[dict[str, Any]] | dict[str, Any], *, expected_effort: str | None = None,
     tool_registry_version: str | None = None,
 ) -> dict[str, Any]:
+    events = normalize_episode_events(events)
     if not events:
         raise ValueError("teacher event stream is empty")
     rows = sorted(events, key=lambda item: int(item.get("sequence", 0)))
@@ -103,9 +106,17 @@ def build_teacher_artifact(
     teacher_effort = None
     for _, event in accepted:
         provider_request = event.get("provider_request") or {}
-        reasoning = provider_request.get("reasoning") if isinstance(provider_request, dict) else None
+        request = event.get("request") or {}
+        reasoning = (
+            provider_request.get("reasoning")
+            if isinstance(provider_request, dict) and provider_request.get("reasoning")
+            else (request.get("reasoning") if isinstance(request, dict) else None)
+        )
         if isinstance(reasoning, dict) and reasoning.get("effort"):
             teacher_effort = str(reasoning["effort"])
+            break
+        if isinstance(request, dict) and request.get("reasoning_effort"):
+            teacher_effort = str(request["reasoning_effort"])
             break
     if expected_effort and teacher_effort and teacher_effort != expected_effort:
         raise ValueError(f"teacher effort {teacher_effort!r} does not match expected {expected_effort!r}")

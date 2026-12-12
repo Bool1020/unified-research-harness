@@ -3,10 +3,11 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .validator import validate_episode
+from .validator import normalize_episode_events, validate_episode
 
 
-def export_episode_samples(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+def export_episode_samples(events: list[dict[str, Any]] | dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    events = normalize_episode_events(events)
     validation = validate_episode(events)
     episode_id = str(events[0].get("episode_id", "")) if events else ""
     config_hash = events[0].get("runtime_config_hash") if events else None

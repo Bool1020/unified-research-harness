@@ -15,7 +15,8 @@ from unified_harness.runtime.policy import EpisodePolicy
 from unified_harness.runtime.react_runtime import run_episode
 from unified_harness.runtime.recorder import EventRecorder
 from unified_harness.runtime.tool_registry import ToolRegistry
-from unified_harness.schemas.episode import EpisodeInput, EpisodeResult
+from unified_harness.runtime.trajectory_codec import extract_resume_state
+from unified_harness.schemas.episode import EpisodeInput, EpisodeResult, EpisodeStatus
 
 
 _SENTINEL = object()
@@ -137,6 +138,7 @@ def evaluate(
     samples_output: str | Path | None = None,
     judgments_output: str | Path | None = None,
     skip_judge: bool = False,
+    resume: bool = False,
     judge_model: str | None = None,
     judge_config_hash: str | None = None,
     judge_accounting: Any = None,
@@ -182,6 +184,83 @@ def evaluate(
     stats_lock = threading.Lock()
     thread_local = threading.local()
 
+    # 断点续跑：支持直接从当前轨迹文件复用已成功样本、对未完成轨迹提取检查点接续执行
+    cached_results: dict[str, EpisodeResult] = {}
+    resume_states: dict[str, dict[str, Any]] = {}
+    cached_judgments: dict[str, dict[str, Any]] = {}
+    if resume:
+        for eid, traj in recorder.trajectories().items():
+            if traj.get("status") == "succeeded":
+                term = traj.get("terminal") or {}
+                segs = traj.get("segments") or []
+                cached_results[eid] = EpisodeResult(
+                    episode_id=eid,
+                    status=EpisodeStatus.SUCCEEDED,
+                    runtime_config_hash=str(traj.get("runtime_config_hash") or config.config_hash),
+                    final_response=term.get("final_response"),
+                    messages=list(segs[-1].get("messages") or []) if segs else [],
+                    usage=dict(term.get("usage") or {}),
+                    turns=int(term.get("turns") or 0),
+                    tool_calls=int(term.get("tool_calls") or 0),
+                    context_revision=int(term.get("context_revision") or 0),
+                    error=term.get("error"),
+                    metadata=dict(term.get("metadata") or {}),
+                )
+            else:
+                rstate = extract_resume_state(traj)
+                if rstate is not None:
+                    resume_states[eid] = rstate
+
+        if samples_output is not None and Path(samples_output).exists():
+            for row in iter_jsonl(samples_output):
+                eid = str(row.get("episode_id") or "")
+                if eid and row.get("status") == "succeeded" and eid not in cached_results:
+                    cached_results[eid] = EpisodeResult(
+                        episode_id=eid,
+                        status=EpisodeStatus.SUCCEEDED,
+                        runtime_config_hash=str(row.get("runtime_config_hash") or config.config_hash),
+                        final_response=row.get("answer"),
+                        messages=[],
+                        usage=dict(row.get("usage") or {}),
+                        turns=int(row.get("turns") or 0),
+                        tool_calls=int(row.get("tool_calls") or 0),
+                        error=row.get("error"),
+                        metadata=dict(row.get("metadata") or {}),
+                    )
+
+        if not skip_judge and judgments_output is not None and Path(judgments_output).exists():
+            for row in iter_jsonl(judgments_output):
+                eid = str(row.get("episode_id") or "")
+                judgment = row.get("judgment")
+                if (
+                    eid
+                    and row.get("status") == "succeeded"
+                    and isinstance(judgment, dict)
+                    and not judgment.get("judge_error")
+                    and not judgment.get("unscored")
+                ):
+                    cached_judgments[eid] = row
+
+    pending_records: list[tuple[int, BenchmarkRecord]] = []
+    for index, record in indexed_records:
+        eid = record.episode.id
+        if resume and eid in cached_results:
+            if not skip_judge and eid in cached_judgments:
+                cached_row = cached_judgments[eid]
+                row = {
+                    "episode_id": eid,
+                    "status": cached_row["status"],
+                    "answer": cached_row.get("answer"),
+                    "judgment": cached_row["judgment"],
+                }
+                rows_by_index[index] = row
+                succeeded_count += int(row["status"] == "succeeded")
+                score_total += float(row["judgment"].get("score", 0.0))
+                continue
+            judge_queue.put((index, record, cached_results[eid]))
+            continue
+        pending_records.append((index, record))
+
     def _get_worker_resources() -> tuple[ToolRegistry, ModelProvider]:
         if not hasattr(thread_local, "tools"):
             thread_local.tools = tools_factory()
@@ -192,7 +271,15 @@ def evaluate(
     def _produce_one(index: int, record: BenchmarkRecord) -> None:
         worker_tools, worker_provider = _get_worker_resources()
         policy = policy_factory(record.episode) if policy_factory else None
-        result = run_episode(record.episode, config, worker_tools, recorder, worker_provider, policy)
+        result = run_episode(
+            record.episode,
+            config,
+            worker_tools,
+            recorder,
+            worker_provider,
+            policy,
+            resume_state=resume_states.get(record.episode.id),
+        )
         if result.runtime_config_hash != config.config_hash:
             raise RuntimeError("runtime returned a different config hash")
         # 采样完一条即落盘，兼顾崩溃恢复与后续离线重评
@@ -250,13 +337,13 @@ def evaluate(
         consumer_futures = [judge_pool.submit(_consume_judgments) for _ in range(judge_workers)]
         try:
             if sample_workers == 1:
-                for index, record in indexed_records:
+                for index, record in pending_records:
                     _produce_one(index, record)
             else:
                 with ThreadPoolExecutor(max_workers=sample_workers, thread_name_prefix="sample") as sample_pool:
                     producer_futures = [
                         sample_pool.submit(_produce_one, index, record)
-                        for index, record in indexed_records
+                        for index, record in pending_records
                     ]
                     for future in producer_futures:
                         future.result()
