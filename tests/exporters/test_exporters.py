@@ -32,10 +32,10 @@ def test_step_and_episode_export_keep_structured_labels():
 
 
 def test_corrupt_tool_pair_is_rejected():
-    events = [e for e in trajectory() if e["event_type"] != "tool_finished"]
-    for index, event in enumerate(events, 1):
-        event["sequence"] = index
-    validation = validate_episode(events)
+    traj = trajectory()[0]
+    traj["segments"][0]["messages"] = [m for m in traj["segments"][0]["messages"] if m["role"] != "tool"]
+    traj["terminal"]["result_msg_end"] = len(traj["segments"][0]["messages"])
+    validation = validate_episode(traj)
     assert not validation.valid_for_step
     assert "TOOL_PAIRING" in validation.reason_codes
 

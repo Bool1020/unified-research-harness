@@ -50,6 +50,7 @@ def main() -> int:
         help="Optional incremental JSONL written as each judgment finishes.",
     )
     parser.add_argument("--skip-judge", action="store_true", help="Only run sampling and defer judging to offline re-grading.")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing compact trajectories and incremental outputs.")
     parser.add_argument(
         "--sample-workers",
         "--workers",
@@ -120,6 +121,7 @@ def main() -> int:
         samples_output=samples_output,
         judgments_output=args.judgments_output,
         skip_judge=args.skip_judge,
+        resume=args.resume,
         judge_model=judge_cfg.model if judge_cfg else None,
         judge_config_hash=judge_cfg.config_hash if judge_cfg else None,
         judge_accounting=judge_client.accounting if judge_client else None,
