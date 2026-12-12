@@ -12,7 +12,7 @@ from urllib import error as urllib_error
 from .config import RetryPolicy
 
 
-DEFAULT_TOOL_RETRY = RetryPolicy(max_attempts=3, initial_backoff_seconds=0.5, max_backoff_seconds=8.0)
+DEFAULT_TOOL_RETRY = RetryPolicy(max_attempts=3, initial_backoff_seconds=1.0, max_backoff_seconds=10.0)
 
 
 def _extract_status_code(exc: BaseException) -> int | None:
@@ -68,10 +68,8 @@ class ToolRegistry:
         self,
         tools: list[Tool] | None = None,
         *,
-        version: str = "v1",
         retry: RetryPolicy | None = None,
     ) -> None:
-        self.version = version
         self.retry = retry or DEFAULT_TOOL_RETRY
         self._tools: dict[str, Tool] = {}
         for tool in tools or []:

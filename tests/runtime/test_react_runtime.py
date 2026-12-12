@@ -405,3 +405,43 @@ def test_evaluate_and_batch_runner_resume_and_offline_judge_from_compact_traject
     saved_batch = list(batch_rec.trajectories().values())[0]
     assert saved_batch["terminal"]["turns"] == 2
     assert saved_batch["resumed"]["resumed_turns"] == 1
+
+
+def test_unlimited_defaults_pass_none_model_timeout_and_keep_tool_timeout(monkeypatch):
+    # 默认 max_tool_calls/time_budget_seconds/model_timeout_seconds 均为 None，工具仍受 120s 超时约束
+    clock = iter([1000.0, 50000.0, 90000.0, 120000.0])
+    last_time = [1000.0]
+
+    def fake_monotonic():
+        try:
+            last_time[0] = next(clock)
+        except StopIteration:
+            pass
+        return last_time[0]
+
+    monkeypatch.setattr("unified_harness.runtime.react_runtime.time.monotonic", fake_monotonic)
+    observed_tool_timeouts = []
+
+    def echo(value: str, _timeout: float | None = None):
+        observed_tool_timeouts.append(_timeout)
+        return {"echo": value}
+
+    calls = [
+        {"id": f"c{i}", "type": "function", "function": {"name": "echo", "arguments": json.dumps({"value": str(i)})}}
+        for i in range(4)
+    ]
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": [calls[0], calls[1]]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": None, "tool_calls": [calls[2], calls[3]]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "done", "tool_calls": []}),
+    ])
+    registry = ToolRegistry([Tool("echo", "echo", {"type": "object"}, echo)])
+    recorder = MemoryEventRecorder()
+    result = run_episode(EpisodeInput("unlimited-defaults", "q"), config(), registry, recorder, provider)
+
+    assert result.status == EpisodeStatus.SUCCEEDED
+    assert result.final_response == "done"
+    assert result.tool_calls == 4
+    assert provider.timeouts == [None, None, None]
+    assert observed_tool_timeouts == [120.0, 120.0, 120.0, 120.0]
+    assert not any(e["event_type"] == "finalization_started" for e in recorder.events[0]["other_events"])

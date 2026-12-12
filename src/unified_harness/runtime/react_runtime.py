@@ -87,10 +87,6 @@ def run_episode(
     resume_state: dict[str, Any] | None = None,
 ) -> EpisodeResult:
     """执行单轨 ReAct 循环并直接落盘单条去重后的精简轨迹。"""
-    if tools.version != config.tool_registry_version:
-        raise ValueError(
-            f"tool registry version {tools.version!r} does not match config {config.tool_registry_version!r}"
-        )
     provider = provider or provider_for_config(config)
     resolved_compaction = config.resolved_compaction_config()
     if compaction_provider is not None:
@@ -146,7 +142,16 @@ def run_episode(
         effective_timeout_limit = timeout_limit if timeout_limit is not None else config.model_timeout_seconds
         for provider_attempt in range(1, effective_retry.max_attempts + 1):
             try:
-                timeout = min(effective_timeout_limit, max(0.001, _remaining_time(started, config)))
+                rem = _remaining_time(started, config)
+                # 当模型单次超时与总时长预算均为 None 时不限制单次请求超时
+                if effective_timeout_limit is None and rem is None:
+                    timeout = None
+                elif effective_timeout_limit is None:
+                    timeout = max(0.001, float(rem))
+                elif rem is None:
+                    timeout = effective_timeout_limit
+                else:
+                    timeout = min(effective_timeout_limit, max(0.001, rem))
                 response = target_provider.complete(deepcopy(request_payload), timeout=timeout)
                 add_usage(response.usage, track_context_window=(kind == "agent"))
                 req_tools = request_payload.get("tools")
@@ -174,7 +179,8 @@ def run_episode(
                     raise
                 delay = min(effective_retry.max_backoff_seconds, effective_retry.initial_backoff_seconds * (2 ** (provider_attempt - 1)))
                 if delay:
-                    time.sleep(min(delay, max(0.0, _remaining_time(started, config))))
+                    rem_sleep = _remaining_time(started, config)
+                    time.sleep(delay if rem_sleep is None else min(delay, max(0.0, rem_sleep)))
         raise AssertionError("unreachable")
 
     def record_step(
@@ -277,7 +283,8 @@ def run_episode(
                 })
 
         while turns < config.max_turns:
-            if _remaining_time(started, config) <= 0:
+            loop_rem = _remaining_time(started, config)
+            if loop_rem is not None and loop_rem <= 0:
                 other_events.append({"event_type": "budget_exhausted", "budget": "time", "limit": config.time_budget_seconds})
                 return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "time budget exhausted")
             if config.max_total_tokens is not None and usage["total_tokens"] >= config.max_total_tokens:
@@ -328,14 +335,16 @@ def run_episode(
                         }
 
             remaining_time = _remaining_time(started, config)
-            if remaining_time <= 0:
+            if remaining_time is not None and remaining_time <= 0:
                 other_events.append({"event_type": "budget_exhausted", "budget": "time", "limit": config.time_budget_seconds})
                 return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "time budget exhausted")
             time_finalize = (
-                config.finalization_reserve_seconds > 0
+                remaining_time is not None
+                and config.finalization_reserve_seconds > 0
                 and remaining_time <= config.finalization_reserve_seconds
             )
-            force_finalize = turns == config.max_turns - 1 or tool_count >= config.max_tool_calls or time_finalize
+            tool_limit_reached = config.max_tool_calls is not None and tool_count >= config.max_tool_calls
+            force_finalize = turns == config.max_turns - 1 or tool_limit_reached or time_finalize
             input_end = len(messages)
             if force_finalize:
                 finalization_message = {"role": "user", "content": FINALIZATION_PROMPT}
@@ -343,14 +352,14 @@ def run_episode(
                 input_end = len(messages)
                 if turns == config.max_turns - 1:
                     finalization_reason = "turn_budget"
-                elif tool_count >= config.max_tool_calls:
+                elif tool_limit_reached:
                     finalization_reason = "tool_budget"
                 else:
                     finalization_reason = "time_budget"
                 other_events.append({
                     "event_type": "finalization_started",
                     "reason": finalization_reason,
-                    "remaining_time_seconds": round(max(0.0, remaining_time), 3),
+                    "remaining_time_seconds": (None if remaining_time is None else round(max(0.0, remaining_time), 3)),
                     "segment_idx": len(completed_segments),
                     "msg_idx": len(messages) - 1,
                 })
@@ -472,7 +481,7 @@ def run_episode(
                     raise ValueError(f"tool arguments for {name} must be a JSON object")
                 local_ids.add(call_id)
                 parsed_calls.append((call_id, name, arguments))
-            if tool_count + len(parsed_calls) > config.max_tool_calls:
+            if config.max_tool_calls is not None and tool_count + len(parsed_calls) > config.max_tool_calls:
                 other_events.append({"event_type": "budget_exhausted", "budget": "tool_calls", "limit": config.max_tool_calls})
                 return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "tool-call budget exhausted")
 
@@ -482,12 +491,20 @@ def run_episode(
                 tool_count += 1
                 try:
                     tool_remaining = _remaining_time(started, config)
-                    if tool_remaining <= 0:
+                    if tool_remaining is not None and tool_remaining <= 0:
                         raise TimeoutError("episode time budget exhausted before tool execution")
-                    effective_tool_timeout = min(config.tool_timeout_seconds, max(0.001, tool_remaining))
+                    effective_tool_timeout = (
+                        config.tool_timeout_seconds
+                        if tool_remaining is None
+                        else min(config.tool_timeout_seconds, max(0.001, tool_remaining))
+                    )
                     value = tools.execute(
                         name, arguments, timeout=effective_tool_timeout, retry=config.tool_retry,
-                        sleep=lambda seconds: time.sleep(min(seconds, max(0.0, _remaining_time(started, config)))),
+                        sleep=lambda seconds: time.sleep(
+                            seconds
+                            if _remaining_time(started, config) is None
+                            else min(seconds, max(0.0, float(_remaining_time(started, config) or 0.0)))
+                        ),
                     )
                     result_content = _result_content(value)
                 except Exception as exc:
@@ -520,5 +537,7 @@ def _request_payload(
     return payload
 
 
-def _remaining_time(started: float, config: RuntimeConfig) -> float:
+def _remaining_time(started: float, config: RuntimeConfig) -> float | None:
+    if config.time_budget_seconds is None:
+        return None
     return config.time_budget_seconds - (time.monotonic() - started)

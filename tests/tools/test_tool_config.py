@@ -9,15 +9,14 @@ import pytest
 from unified_harness.tools import tools_from_dict
 
 
-def test_tool_config_selects_tools_and_version():
+def test_tool_config_selects_tools():
     registry = tools_from_dict({
         "tools": {
-            "version": "research-v2",
             "enabled": ["visit", "python"],
             "python": {"max_output_chars": 1000},
         }
     })
-    assert registry.version == "research-v2"
+    assert not hasattr(registry, "version")
     assert [schema["function"]["name"] for schema in registry.schemas()] == ["python", "visit"]
 
 
