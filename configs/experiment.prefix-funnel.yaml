@@ -2,7 +2,6 @@ experiment:
   method: trajectory_funnel_teacher_prefix
   artifact_root: ../artifacts/teacher
   expected_effort: high
-  tool_registry_version: v3
   reminder_role: system
   max_guided_candidates: 3
 
@@ -13,7 +12,7 @@ experiment:
     api_protocol: chat_completions
     temperature: 0.0
     max_output_tokens: 2048
-    timeout_seconds: 120
+    timeout_seconds: null
     retry:
       max_attempts: 3
       initial_backoff_seconds: 0.5
@@ -26,7 +25,7 @@ experiment:
     api_protocol: chat_completions
     temperature: 0.0
     max_output_tokens: 2048
-    timeout_seconds: 120
+    timeout_seconds: null
     retry:
       max_attempts: 3
       initial_backoff_seconds: 0.5

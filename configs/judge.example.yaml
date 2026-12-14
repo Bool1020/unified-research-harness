@@ -1,13 +1,15 @@
 judge:
-  # 统一官方语义 LLM Judge 示例配置（适用于 BrowseComp / DeepSearchQA / WideSearch）
-  # 正式榜单对齐评测请替换为官方推荐 Judge 模型（如 gpt-4.1-2025-04-14 / gemini-2.5-flash）
-  model: gpt-4.1-2025-04-14
-  endpoint: https://api.openai.com/v1
-  api_key_env: OPENAI_API_KEY
-  api_protocol: chat_completions
-  temperature: 0.0
-  max_output_tokens: 4096
-  timeout_seconds: 300
+  # 统一官方语义 LLM Judge 配置（适用于 BrowseComp / DeepSearchQA / WideSearch）
+  model: gpt-6.1-terra
+  endpoint: https://dsh2026.claxlink.top:36508/v1
+  api_key_env: NEW_API_KEY
+  api_protocol: responses
+  temperature: null
+  max_output_tokens: 16384
+  timeout_seconds: null
+  extra_body:
+    reasoning:
+      effort: medium
   retry:
     max_attempts: 6
     initial_backoff_seconds: 1.0

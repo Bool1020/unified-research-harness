@@ -21,9 +21,11 @@ class FakeProvider:
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests = []
+        self.timeouts = []
 
     def complete(self, request_payload, *, timeout=None) -> ProviderResponse:
         self.requests.append(deepcopy(request_payload))
+        self.timeouts.append(timeout)
         if not self.responses:
             raise AssertionError("unexpected provider call")
         item = self.responses.pop(0)

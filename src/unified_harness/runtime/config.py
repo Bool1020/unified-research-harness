@@ -97,7 +97,7 @@ class ContextPolicy:
     max_input_tokens: int = 128_000
     compact_trigger_tokens: int = 112_000
     recent_messages: int = 8
-    summary_max_tokens: int = 2_048
+    summary_max_tokens: int = 16_384
     compaction_model: CompactionModelConfig | None = None
 
     def __post_init__(self) -> None:
@@ -127,25 +127,26 @@ class RuntimeConfig:
     api_protocol: str = "chat_completions"
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     system_prompt_version: str = "v1"
-    tool_registry_version: str = "v1"
     temperature: float = 0.0
     top_p: float = 1.0
-    max_output_tokens: int = 4_096
-    max_turns: int = 32
-    max_tool_calls: int = 64
+    max_output_tokens: int = 65_536
+    max_turns: int = 50
+    max_tool_calls: int | None = None
     max_total_tokens: int | None = None
-    # 三大评测协议均未硬性限定单题超时，统一默认放宽至 1800s 并预留末尾 120s 强制收尾
-    time_budget_seconds: float = 1800.0
-    finalization_reserve_seconds: float = 120.0
-    model_timeout_seconds: float = 120.0
-    tool_timeout_seconds: float = 60.0
+    # 默认不限制单题总时长与模型请求超时（设为 null）；若显式设置总时长则预留末尾 5 分钟强制收尾
+    time_budget_seconds: float | None = None
+    finalization_reserve_seconds: float = 300.0
+    model_timeout_seconds: float | None = None
+    tool_timeout_seconds: float = 120.0
     tool_choice: str = "auto"
     native_fc_only: bool = True
     parallel_tool_calls: bool = True
     context: ContextPolicy = field(default_factory=ContextPolicy)
-    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    retry: RetryPolicy = field(
+        default_factory=lambda: RetryPolicy(max_attempts=5, initial_backoff_seconds=2.0, max_backoff_seconds=30.0)
+    )
     tool_retry: RetryPolicy = field(
-        default_factory=lambda: RetryPolicy(max_attempts=3, initial_backoff_seconds=0.5, max_backoff_seconds=8.0)
+        default_factory=lambda: RetryPolicy(max_attempts=3, initial_backoff_seconds=1.0, max_backoff_seconds=10.0)
     )
     upstream_commit: str = UPSTREAM_COMMIT
     runtime_version: str = "0.1.0"
@@ -158,13 +159,17 @@ class RuntimeConfig:
             raise ValueError("api_key_env must not be empty")
         if self.api_protocol not in {"chat_completions", "responses"}:
             raise ValueError("api_protocol must be 'chat_completions' or 'responses'")
-        if self.max_turns < 1 or self.max_tool_calls < 0:
+        if self.max_turns < 1 or (self.max_tool_calls is not None and self.max_tool_calls < 0):
             raise ValueError("invalid runtime budget")
-        if self.time_budget_seconds <= 0 or self.model_timeout_seconds <= 0 or self.tool_timeout_seconds <= 0:
+        if (
+            (self.time_budget_seconds is not None and self.time_budget_seconds <= 0)
+            or (self.model_timeout_seconds is not None and self.model_timeout_seconds <= 0)
+            or self.tool_timeout_seconds <= 0
+        ):
             raise ValueError("runtime and request timeouts must be positive")
         if self.finalization_reserve_seconds < 0:
             raise ValueError("finalization_reserve_seconds must not be negative")
-        if self.finalization_reserve_seconds >= self.time_budget_seconds:
+        if self.time_budget_seconds is not None and self.finalization_reserve_seconds >= self.time_budget_seconds:
             raise ValueError("finalization_reserve_seconds must be less than time_budget_seconds")
         if self.upstream_commit in {"", "unlocked"}:
             raise ValueError("upstream_commit must be locked")

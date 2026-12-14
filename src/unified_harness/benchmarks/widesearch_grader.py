@@ -69,12 +69,16 @@ class WideSearchJudgeConfig:
     endpoint: str
     api_key_env: str = "OPENAI_API_KEY"
     api_protocol: str = "chat_completions"
-    temperature: float = 0.0
+    temperature: float | None = 0.0
     max_output_tokens: int = 10_240
-    timeout_seconds: float = 300.0
+    timeout_seconds: float | None = None
     retry: RetryPolicy = field(default_factory=lambda: RetryPolicy(max_attempts=6, initial_backoff_seconds=1.0,
                                                                    max_backoff_seconds=16.0))
     extra_body: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.max_output_tokens < 1 or (self.timeout_seconds is not None and self.timeout_seconds <= 0):
+            raise ValueError("judge max_output_tokens and timeout_seconds must be positive")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "WideSearchJudgeConfig":
@@ -211,13 +215,14 @@ class WideSearchJudgeClient:
         self.accounting = JudgeAccounting()
 
     def json_call(self, prompt: str, *, kind: str) -> dict[str, Any] | None:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": self.config.temperature,
             "max_tokens": self.config.max_output_tokens,
             **self.config.extra_body,
         }
+        if self.config.temperature is not None:
+            payload["temperature"] = self.config.temperature
         prompt_hash = sha256(prompt.encode("utf-8")).hexdigest()
         for attempt in range(1, self.config.retry.max_attempts + 1):
             self.accounting.record_call()

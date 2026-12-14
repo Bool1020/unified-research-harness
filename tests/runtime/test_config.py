@@ -35,27 +35,78 @@ def test_yaml_rejects_inline_and_file_prompt_together(tmp_path):
 
 def test_default_time_budget_finalization_reserve_and_tool_retry():
     cfg = RuntimeConfig(model="fake")
-    assert cfg.time_budget_seconds == 1800.0
-    assert cfg.finalization_reserve_seconds == 120.0
+    assert cfg.temperature == 0.0
+    assert cfg.top_p == 1.0
+    assert cfg.max_output_tokens == 65_536
+    assert cfg.max_turns == 50
+    assert cfg.max_tool_calls is None
+    assert cfg.time_budget_seconds is None
+    assert cfg.finalization_reserve_seconds == 300.0
+    assert cfg.model_timeout_seconds is None
+    assert cfg.tool_timeout_seconds == 120.0
+    assert cfg.context.summary_max_tokens == 16_384
+    assert cfg.retry.max_attempts == 5
     assert cfg.tool_retry.max_attempts == 3
+    assert cfg.resolved_compaction_config().timeout_seconds is None
+    assert cfg.resolved_compaction_config().temperature == 0.0
+    assert not hasattr(cfg, "tool_registry_version")
 
     with pytest.raises(ValueError, match="finalization_reserve_seconds"):
         RuntimeConfig(model="fake", time_budget_seconds=100, finalization_reserve_seconds=120)
     with pytest.raises(ValueError, match="finalization_reserve_seconds"):
         RuntimeConfig(model="fake", finalization_reserve_seconds=-1)
+    with pytest.raises(ValueError, match="invalid runtime budget"):
+        RuntimeConfig(model="fake", max_tool_calls=-1)
+    with pytest.raises(ValueError, match="timeouts must be positive"):
+        RuntimeConfig(model="fake", model_timeout_seconds=0)
+    with pytest.raises(ValueError, match="timeouts must be positive"):
+        RuntimeConfig(model="fake", time_budget_seconds=0)
 
 
 def test_repository_runtime_configs_load_with_updated_budgets():
     repo_root = Path(__file__).resolve().parents[2]
     for name in ("runtime.yaml", "runtime.widesearch.yaml", "runtime.gpt.example.yaml"):
         cfg = RuntimeConfig.from_yaml(repo_root / "configs" / name)
-        assert cfg.time_budget_seconds == 1800.0
-        assert cfg.finalization_reserve_seconds == 120.0
+        assert cfg.temperature == 0.0
+        assert cfg.top_p == 1.0
+        assert cfg.max_output_tokens == 65_536
+        assert cfg.max_turns == 50
+        assert cfg.max_tool_calls is None
+        assert cfg.time_budget_seconds is None
+        assert cfg.finalization_reserve_seconds == 300.0
+        assert cfg.model_timeout_seconds is None
+        assert cfg.tool_timeout_seconds == 120.0
+        assert cfg.context.max_input_tokens == 128_000
+        assert cfg.context.summary_max_tokens == 16_384
+        assert cfg.resolved_compaction_config().timeout_seconds is None
+        assert cfg.resolved_compaction_config().temperature == 0.0
+        assert cfg.retry.max_attempts == 5
         assert cfg.tool_retry.max_attempts == 3
 
     smoke = RuntimeConfig.from_yaml(repo_root / "configs" / "runtime.smoke.yaml")
-    assert smoke.time_budget_seconds == 300.0
+    assert smoke.temperature == 0.0
+    assert smoke.top_p == 1.0
+    assert smoke.max_turns == 6
+    assert smoke.max_tool_calls is None
+    assert smoke.time_budget_seconds is None
     assert smoke.finalization_reserve_seconds == 60.0
+    assert smoke.model_timeout_seconds is None
+    assert smoke.tool_timeout_seconds == 120.0
+
+    from unified_harness.guidance.config import ExperimentConfig, GuidanceCallConfig
+    from unified_harness.tools import tools_from_yaml
+
+    assert GuidanceCallConfig(model="guide", endpoint="https://example.invalid/v1").timeout_seconds is None
+    registry = tools_from_yaml(repo_root / "configs" / "tools.yaml")
+    assert not hasattr(registry, "version")
+    assert [schema["function"]["name"] for schema in registry.schemas()] == ["python", "search", "visit"]
+    for exp_name in ("experiment.teacher-prefix-only.yaml", "experiment.prefix-funnel.yaml"):
+        exp = ExperimentConfig.from_yaml(repo_root / "configs" / exp_name)
+        assert not hasattr(exp, "tool_registry_version")
+        if exp.controller is not None:
+            assert exp.controller.timeout_seconds is None
+        if exp.guard is not None:
+            assert exp.guard.timeout_seconds is None
 
 
 def test_compaction_model_config_supports_decoupled_and_same_model_modes():

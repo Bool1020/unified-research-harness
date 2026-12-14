@@ -5,45 +5,37 @@ runtime:
   api_protocol: chat_completions
   system_prompt_file: ../prompts/base_deep_search.md
   system_prompt_version: deep-search-v1
-  tool_registry_version: v3
   temperature: 0.0
   top_p: 1.0
-  max_output_tokens: 4096
-  max_turns: 32
-  max_tool_calls: 64
-  time_budget_seconds: 1800
-  finalization_reserve_seconds: 120
-  model_timeout_seconds: 120
-  tool_timeout_seconds: 60
+  max_output_tokens: 65536
+  max_turns: 50
+  max_tool_calls: null
+  time_budget_seconds: null
+  finalization_reserve_seconds: 300
+  model_timeout_seconds: null
+  tool_timeout_seconds: 120
   native_fc_only: true
   parallel_tool_calls: true
   upstream_commit: 72e8a44737aadabc8c3f9e5c7ea76883b9c7032f
-  runtime_version: 0.2.0
+  runtime_version: 0.4.0
   context:
     max_input_tokens: 128000
     compact_trigger_tokens: 112000
     recent_messages: 8
-    summary_max_tokens: 2048
-    # 可选：独立配置统一压缩模型与参数（不配置时默认复用被测模型）
-    # compaction_model:
-    #   model: GLM-5.3-Flash
-    #   endpoint: https://dsh2026.claxlink.top:36508/v1
-    #   api_key_env: NEW_API_KEY
-    #   api_protocol: chat_completions
-    #   # auto 会仅对 api.openai.com 识别为 OpenAI；vLLM 请显式配置
-    #   provider_profile: vllm  # auto | openai | vllm | generic
-    #   temperature: 0.0
-    #   max_output_tokens: 2048
-    #   reasoning_effort: low
-    #   thinking_enabled: true
-    #   thinking_budget_tokens: 1024
-    #   # Responses API 还可设置 reasoning_summary: auto
-    #   extra_body: {}
+    summary_max_tokens: 16384
+    # 可选：独立配置压缩参数（留空 model/endpoint 时默认复用被测模型自身）
+    compaction_model:
+      provider_profile: generic  # auto | openai | vllm | generic
+      temperature: 0.0
+      max_output_tokens: 16384
+      timeout_seconds: null
+      reasoning_effort: low
+      extra_body: {}
   retry:
-    max_attempts: 3
-    initial_backoff_seconds: 0.5
-    max_backoff_seconds: 8.0
+    max_attempts: 5
+    initial_backoff_seconds: 2.0
+    max_backoff_seconds: 30.0
   tool_retry:
     max_attempts: 3
-    initial_backoff_seconds: 0.5
-    max_backoff_seconds: 8.0
+    initial_backoff_seconds: 1.0
+    max_backoff_seconds: 10.0

@@ -29,7 +29,6 @@ def response_has_reasoning(step: dict[str, Any], response: dict[str, Any]) -> bo
 
 def build_teacher_artifact(
     events: list[dict[str, Any]] | dict[str, Any], *, expected_effort: str | None = None,
-    tool_registry_version: str | None = None,
 ) -> dict[str, Any]:
     traj = unwrap_trajectory(events)
     if traj is None:
@@ -110,7 +109,6 @@ def build_teacher_artifact(
         "teacher_episode_id": teacher_episode_id,
         "query": query,
         "runtime_config_hash": traj.get("runtime_config_hash"),
-        "tool_registry_version": tool_registry_version,
         "expected_effort": expected_effort,
         "teacher_effort": teacher_effort,
         "teacher_rounds": rounds,

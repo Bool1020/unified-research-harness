@@ -5,16 +5,15 @@ runtime:
   api_protocol: chat_completions
   system_prompt_file: ../prompts/base_deep_search.md
   system_prompt_version: deep-search-v1
-  tool_registry_version: v3
   temperature: 0.0
   top_p: 1.0
   max_output_tokens: 2048
   max_turns: 6
-  max_tool_calls: 12
-  time_budget_seconds: 300
+  max_tool_calls: null
+  time_budget_seconds: null
   finalization_reserve_seconds: 60
-  model_timeout_seconds: 120
-  tool_timeout_seconds: 90
+  model_timeout_seconds: null
+  tool_timeout_seconds: 120
   native_fc_only: true
   parallel_tool_calls: true
   upstream_commit: 72e8a44737aadabc8c3f9e5c7ea76883b9c7032f
