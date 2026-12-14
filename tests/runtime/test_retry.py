@@ -1,3 +1,4 @@
+import json
 import subprocess
 from urllib import error
 
@@ -14,10 +15,13 @@ def test_retry_attempts_are_all_recorded():
     recorder = MemoryEventRecorder()
     config = RuntimeConfig(model="fake", retry=RetryPolicy(max_attempts=2, initial_backoff_seconds=0))
     result = run_episode(EpisodeInput("retry", "q"), config, ToolRegistry(), recorder, provider)
-    calls = [e for e in recorder.events if e["event_type"] == "llm_call"]
+    traj = recorder.events[0]
     assert result.final_response == "ok"
-    assert [e["accepted"] for e in calls] == [False, True]
-    assert len([e for e in recorder.events if e["event_type"] == "retry"]) == 1
+    # 临时重试错误已被清洗，最终轨迹仅保留成功生效的 step 且记录 attempt=2
+    assert len(traj["steps"]) == 1
+    assert traj["steps"][0]["accepted"] is True
+    assert traj["steps"][0]["attempt"] == 2
+    assert traj["other_events"] == []
 
 
 def test_non_retryable_provider_error_fails_immediately():
@@ -30,12 +34,11 @@ def test_non_retryable_provider_error_fails_immediately():
 
     result = run_episode(EpisodeInput("no-retry", "q"), config, ToolRegistry(), recorder, provider)
 
-    calls = [event for event in recorder.events if event["event_type"] == "llm_call"]
+    traj = recorder.events[0]
     assert result.status.value == "failed"
     assert len(provider.requests) == 1
-    assert calls[0]["retryable"] is False
-    assert calls[0]["provider_status_code"] == 401
-    assert not any(event["event_type"] == "retry" for event in recorder.events)
+    assert traj["steps"] == []
+    assert "bad credentials" in str(traj["error"])
 
 
 def test_model_timeout_is_capped_independently_from_episode_budget():
@@ -135,9 +138,8 @@ def test_runtime_records_tool_retry_events_and_recovers():
 
     assert result.status.value == "succeeded"
     assert result.final_response == "final"
-    retries = [e for e in recorder.events if e["event_type"] == "retry" and e.get("operation") == "tool_call"]
-    assert len(retries) == 1
-    assert retries[0]["tool_call_id"] == "c1"
-    assert retries[0]["status_code"] == 503
-    finished = next(e for e in recorder.events if e["event_type"] == "tool_finished")
-    assert finished["status"] == "ok"
+    assert attempts["count"] == 2
+    traj = recorder.events[0]
+    assert traj["other_events"] == []
+    tool_msgs = [m for m in traj["segments"][0]["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_msgs[0]["content"]) == {"recovered": "ok"}

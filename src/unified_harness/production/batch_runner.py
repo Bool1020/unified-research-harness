@@ -102,7 +102,8 @@ class BatchRunner:
                 if job is None:
                     return
                 policy = self.policy_factory(job.episode) if self.policy_factory else None
-                result = run_episode(job.episode, self.config, tools, self.recorder, provider, policy)
+                rstate = self.recorder.resume_state_for(job.episode.id) if job.attempts > 1 else None
+                result = run_episode(job.episode, self.config, tools, self.recorder, provider, policy, resume_state=rstate)
                 retry_failed = result.status.value != "succeeded" and job.attempts < self.max_attempts
                 self.manifest.complete(job, result, retry_failed=retry_failed)
                 # 终态轨迹（成功或不再重试）立即落盘并异步入队 Judge 消费者

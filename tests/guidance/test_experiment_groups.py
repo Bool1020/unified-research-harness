@@ -73,22 +73,32 @@ def json_response(value):
 def test_teacher_builder_stops_at_plain_or_encrypted_reasoning_boundary():
     call1 = {"id": "a", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
     call2 = {"id": "b", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
-    events = [
-        {"event_type": "episode_started", "episode_id": "sample", "sequence": 1,
-         "runtime_config_hash": "h", "episode": {"id": "sample", "query": "q", "metadata": {}}},
-        {"event_type": "llm_call", "episode_id": "sample", "sequence": 2, "call_kind": "agent", "accepted": True,
-         "response": {"role": "assistant", "tool_calls": [call1]}, "raw_response": {"id": "plain"}, "usage": {}},
-        {"event_type": "tool_finished", "episode_id": "sample", "sequence": 3, "tool_call_id": "a",
-         "message": {"role": "tool", "tool_call_id": "a", "content": "x"}},
-        {"event_type": "llm_call", "episode_id": "sample", "sequence": 4, "call_kind": "agent", "accepted": True,
-         "response": {"role": "assistant", "tool_calls": [call2], "response_items": [
-             {"type": "reasoning", "encrypted_content": "opaque"}
-         ]}, "raw_response": {"id": "encrypted"}, "usage": {"reasoning_tokens": 0}},
-        {"event_type": "tool_finished", "episode_id": "sample", "sequence": 5, "tool_call_id": "b",
-         "message": {"role": "tool", "tool_call_id": "b", "content": "y"}},
-        {"event_type": "episode_finished", "episode_id": "sample", "sequence": 6, "status": "succeeded"},
-    ]
-    built = build_teacher_artifact(events, expected_effort="high", tool_registry_version="v1")
+    traj = {
+        "schema_version": "compact-trajectory-v1",
+        "episode_id": "sample",
+        "runtime_config_hash": "h",
+        "status": "succeeded",
+        "started": {"sequence": 1, "context_revision": 0, "episode": {"id": "sample", "query": "q", "metadata": {}}},
+        "segments": [{
+            "context_revision": 0,
+            "compaction": None,
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "tool_calls": [call1]},
+                {"role": "tool", "tool_call_id": "a", "content": "x"},
+                {"role": "assistant", "tool_calls": [call2], "response_items": [{"type": "reasoning", "encrypted_content": "opaque"}]},
+                {"role": "tool", "tool_call_id": "b", "content": "y"},
+            ],
+        }],
+        "steps": [
+            {"sequence": 1, "call_kind": "agent", "accepted": True, "segment_idx": 0, "input_msg_end": 2, "response_msg_idx": 2, "response_id": "plain", "usage": {}},
+            {"sequence": 2, "call_kind": "agent", "accepted": True, "segment_idx": 0, "input_msg_end": 4, "response_msg_idx": 4, "response_id": "encrypted", "usage": {"reasoning_tokens": 0}},
+        ],
+        "other_events": [],
+        "terminal": {"status": "succeeded"},
+    }
+    built = build_teacher_artifact(traj, expected_effort="high", tool_registry_version="v1")
     assert built["leading_reasoning_free_rounds"] == 1
     assert built["boundary_response_id"] == "encrypted"
     assert [message["role"] for message in built["prefix_messages"]] == ["assistant", "tool"]
@@ -139,7 +149,7 @@ def test_group3_rejects_first_candidate_executes_second_and_exports_transient_re
     assert result.status == EpisodeStatus.SUCCEEDED
     assert executed == ["good"]
     assert not any(message.get("role") == "system" and "具体查询" in str(message.get("content")) for message in result.messages[2:])
-    rejected = [event for event in recorder.events if event.get("candidate_attempt") == 1 and event["event_type"] == "llm_call"]
+    rejected = [st for st in recorder.events[0]["steps"] if st.get("candidate_attempt") == 1]
     assert rejected[0]["accepted"] is False
     assert validate_episode(recorder.events).valid_for_episode
     steps, _ = export_step_samples(recorder.events)
@@ -206,8 +216,9 @@ def test_group3_all_unsafe_candidates_trigger_permanent_baseline_fallback():
     assert result.status == EpisodeStatus.SUCCEEDED, result.error
     assert executed == ["baseline"]
     assert len(controller.requests) == 1 and len(guard_provider.requests) == 3
-    fallback = next(event for event in recorder.events if event["event_type"] == "guidance_fallback")
+    traj = recorder.events[0]
+    fallback = next(event for event in traj["other_events"] if event["event_type"] == "guidance_fallback")
     assert fallback["audit"]["permanent"] is True
-    accepted = [event for event in recorder.events if event["event_type"] == "llm_call" and event.get("accepted")]
+    accepted = [st for st in traj["steps"] if st.get("accepted")]
     assert accepted[0]["fallback_baseline"] is True
     assert accepted[1]["transient_messages"] == []
