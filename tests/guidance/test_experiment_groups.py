@@ -5,7 +5,8 @@ import json
 from fake_provider import FakeProvider, raw_response
 from unified_harness.exporters import export_episode_samples, export_step_samples, validate_episode
 from unified_harness.guidance.config import ExperimentConfig, GuidanceCallConfig
-from unified_harness.guidance.policies import TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
+from unified_harness.guidance.policies import SavedContextResumePolicy, TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
+from unified_harness.guidance.saved_context import build_saved_context_artifact
 from unified_harness.guidance.teacher_prefix import build_teacher_artifact
 from unified_harness.runtime import MemoryEventRecorder, RuntimeConfig, Tool, ToolRegistry, run_episode
 from unified_harness.runtime.config import RetryPolicy
@@ -122,6 +123,136 @@ def test_group2_prefix_continuation_validates_and_exports():
     assert steps[0]["experiment_method"] == "teacher_prefix_only"
     assert steps[0]["canonical_messages"][2]["tool_calls"][0]["id"] == "teacher-1"
     assert episodes[0]["training_eligible"] is True
+
+
+def test_saved_context_resume_removes_forced_final_and_preserves_cumulative_accounting():
+    tool_call = {
+        "id": "saved-tool", "type": "function",
+        "function": {"name": "echo", "arguments": '{"value":"saved"}'},
+    }
+    forced_prompt = (
+        "This is the final model turn. Do not call tools. Using only the evidence already collected, "
+        "produce the best possible final answer now. Follow the original requested output format, "
+        "and state any remaining uncertainty explicitly."
+    )
+    saved_messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "research this"},
+        {"role": "user", "content": "Runtime memory summary from earlier turns.\n\nGoal\nContinue."},
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "saved-tool", "content": "saved evidence"},
+        {"role": "user", "content": forced_prompt},
+        {"role": "assistant", "content": "forced answer", "tool_calls": []},
+    ]
+    events = [
+        {"event_type": "episode_started", "episode_id": "sample", "sequence": 1,
+         "runtime_config_hash": "old", "episode": {"id": "sample", "query": "research this", "metadata": {}}},
+        {"event_type": "finalization_started", "episode_id": "sample", "sequence": 2,
+         "reason": "turn_budget", "turns_used": 31, "tool_calls_used": 10, "context_revision": 1},
+        {"event_type": "llm_call", "episode_id": "sample", "sequence": 3, "call_kind": "agent",
+         "accepted": True, "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+                                      "reasoning_tokens": 5}},
+        {"event_type": "episode_finished", "episode_id": "sample", "sequence": 4, "status": "succeeded",
+         "result": {"messages": saved_messages, "turns": 32, "tool_calls": 10, "context_revision": 1,
+                    "usage": {"input_tokens": 1100, "output_tokens": 220, "total_tokens": 1320,
+                              "reasoning_tokens": 55}}},
+    ]
+    built = build_saved_context_artifact(events, expected_effort="high", tool_registry_version="v1")
+    assert built["copied_turns"] == 31
+    assert built["copied_usage"] == {
+        "input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200, "reasoning_tokens": 50,
+    }
+    assert [message["role"] for message in built["resume_messages"]] == ["user", "assistant", "tool"]
+    assert all(message.get("content") != forced_prompt for message in built["resume_messages"])
+
+    experiment = ExperimentConfig(
+        method="saved_context_resume", artifact_root="/unused", expected_effort="high",
+    )
+    policy = SavedContextResumePolicy(built, experiment)
+    recorder = MemoryEventRecorder()
+    config = runtime_config(system_prompt="system", max_turns=50)
+    result = run_episode(
+        EpisodeInput("sample", "research this"), config, ToolRegistry(), recorder,
+        FakeProvider([raw_response(
+            {"role": "assistant", "content": "continued answer", "tool_calls": []},
+            input_tokens=50, output_tokens=10, reasoning_tokens=2,
+        )]), policy,
+    )
+    assert result.status == EpisodeStatus.SUCCEEDED
+    assert result.final_response == "continued answer"
+    assert result.turns == 32 and result.tool_calls == 10 and result.context_revision == 1
+    assert result.usage == {
+        "input_tokens": 1050, "output_tokens": 210, "total_tokens": 1260, "reasoning_tokens": 52,
+    }
+    bootstrap = next(event for event in recorder.events[0]["other_events"] if event["event_type"] == "policy_bootstrap")
+    assert bootstrap["validation_mode"] == "saved_context_resume"
+    assert bootstrap["audit"]["forced_final_removed"] is True
+
+
+def test_saved_context_resume_can_retry_failed_final_answer_without_losing_usage():
+    forced_prompt = (
+        "This is the final model turn. Do not call tools. Using only the evidence already collected, "
+        "produce the best possible final answer now. Follow the original requested output format, "
+        "and state any remaining uncertainty explicitly."
+    )
+    saved_messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "research this"},
+        {"role": "assistant", "content": "evidence gathered", "tool_calls": []},
+        {"role": "user", "content": forced_prompt},
+    ]
+    events = [
+        {"event_type": "episode_started", "episode_id": "sample", "sequence": 1,
+         "runtime_config_hash": "old", "episode": {"id": "sample", "query": "research this", "metadata": {}}},
+        {"event_type": "finalization_started", "episode_id": "sample", "sequence": 2,
+         "reason": "turn_budget", "turns_used": 49, "tool_calls_used": 10, "context_revision": 1},
+        {"event_type": "episode_failed", "episode_id": "sample", "sequence": 3, "status": "failed",
+         "result": {"messages": saved_messages, "turns": 49, "tool_calls": 10, "context_revision": 1,
+                    "usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200,
+                              "reasoning_tokens": 50}}},
+    ]
+    built = build_saved_context_artifact(events, expected_effort="high", tool_registry_version="v1")
+    assert built["copied_turns"] == 49
+    assert built["copied_usage"] == {
+        "input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200, "reasoning_tokens": 50,
+    }
+    assert built["resume_messages"] == [{"role": "assistant", "content": "evidence gathered", "tool_calls": []}]
+    assert built["source_terminal_event"] == "episode_failed"
+
+
+def test_saved_context_resume_can_continue_from_complete_tool_boundary_after_provider_failure():
+    tool_call = {
+        "id": "saved-tool", "type": "function",
+        "function": {"name": "echo", "arguments": '{"value":"saved"}'},
+    }
+    events = [
+        {"event_type": "episode_started", "episode_id": "sample", "sequence": 1,
+         "runtime_config_hash": "old", "episode": {"id": "sample", "query": "research this", "metadata": {}}},
+        {"event_type": "llm_call", "episode_id": "sample", "sequence": 2,
+         "call_kind": "agent", "accepted": True,
+         "usage": {"input_tokens": 112267, "output_tokens": 136, "total_tokens": 112403,
+                   "reasoning_tokens": 102}},
+        {"event_type": "episode_failed", "episode_id": "sample", "sequence": 3, "status": "failed",
+         "result": {
+             "messages": [
+                 {"role": "system", "content": "system"},
+                 {"role": "user", "content": "research this"},
+                 {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+                 {"role": "tool", "tool_call_id": "saved-tool", "content": "saved evidence"},
+             ],
+             "turns": 34, "tool_calls": 72, "context_revision": 1,
+             "usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200,
+                       "reasoning_tokens": 50},
+         }},
+    ]
+    built = build_saved_context_artifact(events, expected_effort="high", tool_registry_version="v1")
+    assert built["copied_turns"] == 34
+    assert built["copied_tool_calls"] == 72
+    assert built["copied_usage"]["total_tokens"] == 1200
+    assert built["copied_last_input_tokens"] == 112267
+    assert built["copied_last_output_tokens"] == 136
+    assert built["forced_final_removed"] is False
+    assert [message["role"] for message in built["resume_messages"]] == ["assistant", "tool"]
 
 
 def test_group3_rejects_first_candidate_executes_second_and_exports_transient_reminder():

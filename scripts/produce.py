@@ -32,6 +32,11 @@ def main() -> int:
     )
     parser.add_argument("--judge-workers", type=int, default=1, help="Concurrent consumer threads when judging hook is attached.")
     parser.add_argument("--rollouts", type=int, default=1)
+    parser.add_argument(
+        "--no-recover-interrupted",
+        action="store_true",
+        help="Do not reset running jobs; use when adding workers to an active manifest.",
+    )
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--shard-count", type=int, default=1)
     args = parser.parse_args()
@@ -56,7 +61,11 @@ def main() -> int:
         judge_workers=args.judge_workers,
     )
     queries = load_queries(args.input, shard_index=args.shard_index, shard_count=args.shard_count)
-    print(json.dumps(runner.run(queries, rollouts=args.rollouts), ensure_ascii=False))
+    print(json.dumps(runner.run(
+        queries,
+        rollouts=args.rollouts,
+        recover_interrupted=not args.no_recover_interrupted,
+    ), ensure_ascii=False))
     return 0
 
 

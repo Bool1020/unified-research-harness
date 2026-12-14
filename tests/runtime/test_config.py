@@ -63,6 +63,11 @@ def test_default_time_budget_finalization_reserve_and_tool_retry():
         RuntimeConfig(model="fake", time_budget_seconds=0)
 
 
+def test_tool_call_budget_can_be_disabled():
+    cfg = RuntimeConfig(model="fake", max_tool_calls=None)
+    assert cfg.max_tool_calls is None
+
+
 def test_repository_runtime_configs_load_with_updated_budgets():
     repo_root = Path(__file__).resolve().parents[2]
     for name in ("runtime.yaml", "runtime.widesearch.yaml", "runtime.gpt.example.yaml"):

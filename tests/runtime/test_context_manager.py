@@ -62,3 +62,6 @@ def test_build_summary_request_applies_independent_compaction_model_and_params()
     assert req["_harness_thinking_budget_tokens"] == 256
     assert req["chat_template_kwargs"] == {"enable_thinking": False}
     assert len(recent) == 2
+    assert "tools" not in req
+    assert "tool_choice" not in req
+    assert "parallel_tool_calls" not in req

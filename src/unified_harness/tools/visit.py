@@ -5,9 +5,32 @@ import ipaddress
 import os
 import socket
 from urllib import request
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 from unified_harness.runtime.tool_registry import Tool
+
+
+def _ascii_url(url: str) -> str:
+    """Encode an IRI as an ASCII URL suitable for urllib and Jina Reader."""
+    parts = urlsplit(url)
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("url has no hostname")
+    ascii_host = hostname.encode("idna").decode("ascii")
+    if ":" in ascii_host and not ascii_host.startswith("["):
+        ascii_host = f"[{ascii_host}]"
+    userinfo = ""
+    if parts.username is not None:
+        userinfo = quote(parts.username, safe="-._~")
+        if parts.password is not None:
+            userinfo += ":" + quote(parts.password, safe="-._~")
+        userinfo += "@"
+    port = f":{parts.port}" if parts.port is not None else ""
+    netloc = f"{userinfo}{ascii_host}{port}"
+    path = quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="=&?/:;+,%@!$'()*[]-._~")
+    fragment = quote(parts.fragment, safe="=&?/:;+,%@!$'()*[]-._~")
+    return urlunsplit((parts.scheme, netloc, path, query, fragment))
 
 
 class _TextExtractor(HTMLParser):
@@ -58,7 +81,7 @@ def _reject_explicit_private_target(url: str) -> None:
 class _SafeRedirectHandler(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _reject_private_host(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, _ascii_url(newurl))
 
 
 def visit_tool(
@@ -87,11 +110,12 @@ def visit_tool(
             else:
                 _reject_private_host(url)
         limit = max(1_000, min(int(max_chars), max_chars_limit))
+        ascii_url = _ascii_url(url)
         if provider == "jina":
             api_key = os.getenv(api_key_env, "")
             if not api_key:
                 raise RuntimeError(f"{api_key_env} is required for the Jina visit tool")
-            fetch_url = f"{endpoint.rstrip('/')}/{url}"
+            fetch_url = f"{endpoint.rstrip('/')}/{ascii_url}"
             req = request.Request(
                 fetch_url,
                 headers={
@@ -102,7 +126,7 @@ def visit_tool(
             )
             response_context = request.urlopen(req, timeout=_timeout)
         else:
-            req = request.Request(url, headers={"User-Agent": user_agent})
+            req = request.Request(ascii_url, headers={"User-Agent": user_agent})
             opener = request.build_opener() if allow_private_networks else request.build_opener(_SafeRedirectHandler())
             response_context = opener.open(req, timeout=_timeout)
 

@@ -15,15 +15,23 @@ def load_queries(path: str | Path, *, shard_index: int = 0, shard_count: int = 1
             if not line.strip():
                 continue
             row = json.loads(line)
-            sample_id = str(row.get("id", line_number))
+            sample_id = str(
+                row.get("id")
+                or row.get("sample_id")
+                or row.get("instance_id")
+                or line_number
+            )
             if _stable_shard(sample_id, shard_count) != shard_index:
                 continue
             query = row.get("query", row.get("question"))
             if not isinstance(query, str):
                 raise ValueError(f"line {line_number}: missing string query/question")
-            metadata = row.get("metadata") or {}
+            metadata = dict(row.get("metadata") or {})
             if not isinstance(metadata, dict):
                 raise ValueError(f"line {line_number}: metadata must be an object")
+            for key in ("evaluation", "language"):
+                if key in row and key not in metadata:
+                    metadata[key] = row[key]
             yield EpisodeInput(id=sample_id, query=query, metadata=metadata)
 
 

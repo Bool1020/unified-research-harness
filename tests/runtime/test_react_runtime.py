@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from fake_provider import FakeProvider, raw_response
 from unified_harness import (
     CompactionModelConfig, EpisodeInput, JsonlEventRecorder, MemoryEventRecorder,
@@ -60,6 +62,39 @@ def test_parallel_structured_calls_are_paired_and_replayed():
     assert [json.loads(m["content"])["echo"] for m in tool_messages] == ["x", "y"]
     persisted_tools = [m for m in recorder.events[0]["segments"][0]["messages"] if m["role"] == "tool"]
     assert persisted_tools == tool_messages
+
+
+def test_tool_call_budget_can_be_disabled_at_runtime():
+    calls = [
+        {
+            "id": f"call-{index}",
+            "type": "function",
+            "function": {"name": "echo", "arguments": json.dumps({"value": index})},
+        }
+        for index in range(65)
+    ]
+    provider = FakeProvider([
+        raw_response({"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "done", "tool_calls": []}),
+    ])
+    registry = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: value)])
+    recorder = MemoryEventRecorder()
+
+    result = run_episode(
+        EpisodeInput("unlimited-tools", "q"),
+        config(max_turns=3, max_tool_calls=None),
+        registry,
+        recorder,
+        provider,
+    )
+
+    assert result.status == EpisodeStatus.SUCCEEDED
+    assert result.tool_calls == 65
+    assert sum(m["role"] == "tool" for m in recorder.events[0]["segments"][0]["messages"]) == 65
+    assert not any(
+        event["event_type"] == "budget_exhausted" and event.get("budget") == "tool_calls"
+        for event in recorder.events[0]["other_events"]
+    )
 
 
 def test_text_tool_fallback_is_rejected_not_parsed():
@@ -356,7 +391,10 @@ def test_resume_from_compact_trajectory_across_compaction_produces_full_valid_tr
     assert len(traj["segments"]) == 2
     assert validate_episode(traj).valid_for_step
     steps, rejected = export_step_samples(traj)
-    assert rejected is None and len(steps) == 3
+    assert rejected is None and len(steps) == 4
+    assert [s["call_kind"] for s in steps] == ["agent", "agent", "compaction", "agent"]
+    assert steps[2]["assistant"]["content"] == "summary memory"
+    assert resumed.usage["total_tokens"] == first.usage["total_tokens"] + 15
 
 
 def test_evaluate_and_batch_runner_resume_and_offline_judge_from_compact_trajectories(tmp_path):
@@ -445,3 +483,39 @@ def test_unlimited_defaults_pass_none_model_timeout_and_keep_tool_timeout(monkey
     assert provider.timeouts == [None, None, None]
     assert observed_tool_timeouts == [120.0, 120.0, 120.0, 120.0]
     assert not any(e["event_type"] == "finalization_started" for e in recorder.events[0]["other_events"])
+
+
+def test_saved_context_artifact_from_compact_forced_answer():
+    from unified_harness.guidance.saved_context import build_saved_context_artifact
+
+    rec = MemoryEventRecorder()
+    registry = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda: "evidence")])
+    call = {"id": "one", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
+    result = run_episode(EpisodeInput("a", "question"), config(max_turns=2), registry, rec, FakeProvider([
+        raw_response({"role": "assistant", "tool_calls": [call]}, "tool_calls"),
+        raw_response({"role": "assistant", "content": "forced answer"}, output_tokens=50),
+    ]))
+    assert result.status == EpisodeStatus.SUCCEEDED
+    artifact = build_saved_context_artifact(rec.events)
+    assert artifact["copied_turns"] == artifact["copied_tool_calls"] == 1
+    assert artifact["copied_usage"]["total_tokens"] == 15
+    assert artifact["copied_last_output_tokens"] == 5
+    assert [m["role"] for m in artifact["resume_messages"]] == ["assistant", "tool"]
+
+
+def test_legacy_log_cannot_be_overwritten(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"episode_id":"a","event_type":"episode_started"}\n')
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="read-only"):
+        JsonlEventRecorder(path)
+    assert path.read_bytes() == original
+
+
+def test_resume_rejects_reused_id_with_changed_query():
+    rec = MemoryEventRecorder()
+    run_episode(EpisodeInput("same", "old"), config(), ToolRegistry(), rec,
+                FakeProvider([raw_response({"role": "assistant", "content": "old answer"})]))
+    with pytest.raises(ValueError, match="query mismatch"):
+        evaluate(None, [BenchmarkRecord(EpisodeInput("same", "new"), "ref")],
+                 config=config(), tools=ToolRegistry(), recorder=rec, provider=FakeProvider([]), resume=True)

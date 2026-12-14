@@ -37,8 +37,30 @@ def load_trajectories(path: str | Path, *, deduplicate: bool = True) -> list[dic
     if not source.exists():
         return []
     opener = gzip.open if source.suffix == ".gz" else open
-    rows = [json.loads(line) for line in opener(source, "rt", encoding="utf-8") if line.strip()]
+    with opener(source, "rt", encoding="utf-8") as stream:
+        rows = list(iter_trajectories(json.loads(line) for line in stream if line.strip()))
     return deduplicate_trajectories(rows) if deduplicate else rows
+
+
+def iter_trajectories(rows: Iterable[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    """Convert legacy event logs before deduplicating complete attempts."""
+    from .legacy import convert_episode
+
+    pending: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if is_compact_trajectory(row):
+            yield row
+            continue
+        if not row.get("event_type") or not row.get("episode_id"):
+            raise ValueError("unknown trajectory format")
+        eid = str(row["episode_id"])
+        if row["event_type"] == "episode_started" and eid in pending:
+            yield convert_episode(pending.pop(eid))
+        pending.setdefault(eid, []).append(row)
+        if row["event_type"] in {"episode_finished", "episode_failed"}:
+            yield convert_episode(pending.pop(eid))
+    for events in pending.values():
+        yield convert_episode(events)
 
 
 def extract_resume_state(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -48,11 +70,13 @@ def extract_resume_state(record: dict[str, Any]) -> dict[str, Any] | None:
     segments, steps = record["segments"], record.get("steps") or []
     fin_bound: tuple[int, int] | None = None
     boot_turns = boot_tools = boot_end = 0
+    bootstrap = {}
     seen_ids: set[str] = set()
     for oe in record.get("other_events") or []:
         if oe.get("event_type") == "finalization_started" and "segment_idx" in oe and "msg_idx" in oe:
             fin_bound = (int(oe["segment_idx"]), int(oe["msg_idx"]))
         elif oe.get("event_type") == "policy_bootstrap":
+            bootstrap = oe
             boot_turns, boot_tools, boot_end = int(oe.get("copied_turns") or 0), int(oe.get("copied_tool_calls") or 0), int(oe.get("msg_end") or 0)
             seen_ids.update(str(m["tool_call_id"]) for m in segments[0]["messages"][:boot_end] if m.get("role") == "tool" and m.get("tool_call_id"))
 
@@ -85,9 +109,17 @@ def extract_resume_state(record: dict[str, Any]) -> dict[str, Any] | None:
     if best_seg + 1 < len(segments) and isinstance((comp := segments[best_seg + 1].get("compaction") or {}).get("post_msg_end"), int) and comp.get("status") == "ok":
         best_seg, best_end, compacted = best_seg + 1, int(comp["post_msg_end"]), True
 
+        for pos in range(best_pos, len(steps)):
+            st = steps[pos]
+            if st.get("segment_idx") == best_seg - 1 and st.get("call_kind") == "compaction" and st.get("accepted"):
+                best_pos = pos + 1
+                break
+
     prior_steps = deepcopy(steps[:best_pos])
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "reasoning_tokens": 0}
-    last_in = last_out = None
+    usage.update(bootstrap.get("copied_usage") or {})
+    last_in = None if compacted else bootstrap.get("copied_last_input_tokens")
+    last_out = None if compacted else bootstrap.get("copied_last_output_tokens")
     for st in prior_steps:
         u = st.get("usage") or {}
         for k in usage:
@@ -109,7 +141,7 @@ def extract_resume_state(record: dict[str, Any]) -> dict[str, Any] | None:
         "active_compaction": deepcopy(active.get("compaction")),
         "prior_steps": prior_steps,
         "prior_tools": deepcopy(record.get("tools") or []),
-        "prior_other_events": [deepcopy(oe) for oe in (record.get("other_events") or []) if oe.get("event_type") == "policy_bootstrap"],
+        "prior_other_events": [deepcopy(oe) for oe in (record.get("other_events") or []) if oe.get("event_type") in {"policy_bootstrap", "guidance_fallback"}],
     }
 
 
@@ -145,7 +177,18 @@ class JsonlEventRecorder(EventRecorder):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fsync = fsync
         self._lock = threading.Lock()
-        self._written_ids = {str(r["episode_id"]) for r in load_trajectories(self.path, deduplicate=False) if r.get("episode_id")}
+        self._written_ids: set[str] = set()
+        if self.path.suffix == ".gz":
+            raise ValueError("compressed trajectories are read-only, choose a new .jsonl output")
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if not is_compact_trajectory(row):
+                        raise ValueError("legacy event logs are read-only, choose a new .jsonl output")
+                    self._written_ids.add(str(row["episode_id"]))
 
     def _write_lines(self, target: Path, mode: str, payloads: Iterable[dict[str, Any]]) -> None:
         with target.open(mode, encoding="utf-8") as stream:

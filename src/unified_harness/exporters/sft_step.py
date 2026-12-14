@@ -23,10 +23,13 @@ def export_step_samples(events: list[dict[str, Any]] | dict[str, Any]) -> tuple[
     top_tools = traj.get("tools") or []
     samples = []
     for step in traj.get("steps") or []:
-        if step.get("call_kind") != "agent" or not step.get("accepted"):
+        kind = step.get("call_kind")
+        if kind not in {"agent", "compaction"} or not step.get("accepted"):
+            continue
+        if kind == "compaction" and (step.get("finish_reason") == "length" or not step.get("summary_messages")):
             continue
         seg_msgs = segments[step["segment_idx"]]["messages"]
-        canonical = deepcopy(seg_msgs[: step["input_msg_end"]])
+        canonical = deepcopy(step["summary_messages"] if kind == "compaction" else seg_msgs[: step["input_msg_end"]])
         transient = deepcopy(step.get("transient_messages") or [])
         req_params = step.get("request_params") or {}
         req_tools = (
@@ -43,6 +46,7 @@ def export_step_samples(events: list[dict[str, Any]] | dict[str, Any]) -> tuple[
             "id": f"{episode_id}:step:{step['sequence']}",
             "episode_id": episode_id,
             "runtime_config_hash": config_hash,
+            "call_kind": kind,
             "context_revision": step.get("context_revision", 0),
             "messages": deepcopy(canonical) + deepcopy(transient),
             "canonical_messages": canonical,

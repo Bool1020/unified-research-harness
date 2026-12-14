@@ -56,9 +56,16 @@ class BatchRunner:
         self.judge_workers = judge_workers
         self.judgments_output = judgments_output
 
-    def run(self, episodes: Iterable[EpisodeInput], *, rollouts: int = 1) -> dict[str, int]:
+    def run(
+        self,
+        episodes: Iterable[EpisodeInput],
+        *,
+        rollouts: int = 1,
+        recover_interrupted: bool = True,
+    ) -> dict[str, int]:
         self.manifest.seed(episodes, self.run_config_hash, rollouts=rollouts)
-        self.manifest.recover_interrupted(self.run_config_hash)
+        if recover_interrupted:
+            self.manifest.recover_interrupted(self.run_config_hash)
 
         sample_sink = JsonlSink(self.samples_output) if self.samples_output is not None else None
         judgment_sink = JsonlSink(self.judgments_output) if self.judgments_output is not None else None

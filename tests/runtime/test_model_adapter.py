@@ -1,3 +1,4 @@
+from http.client import IncompleteRead
 from urllib import error
 
 import pytest
@@ -5,6 +6,7 @@ import pytest
 from fake_provider import raw_response
 from unified_harness.runtime.model_adapter import (
     OpenAICompatibleProvider,
+    OpenAIResponsesProvider,
     ProviderError,
     normalize_provider_response,
     normalize_responses_response,
@@ -84,6 +86,21 @@ def test_http_status_controls_provider_retryability(monkeypatch, status_code, re
 
     assert caught.value.status_code == status_code
     assert caught.value.retryable is retryable
+
+
+@pytest.mark.parametrize("provider_class", [OpenAICompatibleProvider, OpenAIResponsesProvider])
+def test_incomplete_read_is_a_retryable_provider_error(monkeypatch, provider_class):
+    def fail(*args, **kwargs):
+        raise IncompleteRead(b"partial", 100)
+
+    monkeypatch.setattr("unified_harness.runtime.model_adapter.request.urlopen", fail)
+    provider = provider_class("https://example.test/v1", api_key="test")
+
+    with pytest.raises(ProviderError) as caught:
+        provider.complete({"model": "fake", "messages": []}, timeout=1)
+
+    assert caught.value.retryable is True
+    assert "IncompleteRead" in str(caught.value)
 
 
 def test_responses_request_omits_tool_fields_when_no_tools():

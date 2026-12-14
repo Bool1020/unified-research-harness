@@ -8,7 +8,8 @@ from unified_harness.runtime.policy import EpisodePolicy
 from unified_harness.schemas.episode import EpisodeInput
 
 from .config import ExperimentConfig
-from .policies import TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
+from .policies import SavedContextResumePolicy, TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
+from .saved_context import load_saved_context_artifact
 from .teacher_prefix import load_teacher_artifact
 
 
@@ -49,6 +50,9 @@ class ExperimentPolicyFactory:
         path = next((candidate for candidate in candidates if candidate.is_file()), None)
         if path is None:
             raise FileNotFoundError(f"no teacher artifact for {sample_id!r} under {root}")
+        if self.config.method == "saved_context_resume":
+            artifact = load_saved_context_artifact(path)
+            return SavedContextResumePolicy(artifact, self.config)
         artifact = load_teacher_artifact(path)
         if self.config.method == "teacher_prefix_only":
             return TeacherPrefixOnlyPolicy(artifact, self.config)

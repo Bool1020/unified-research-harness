@@ -48,7 +48,7 @@ class ExperimentConfig:
     guard: GuidanceCallConfig | None = None
 
     def __post_init__(self) -> None:
-        methods = {"teacher_prefix_only", "trajectory_funnel_teacher_prefix"}
+        methods = {"teacher_prefix_only", "trajectory_funnel_teacher_prefix", "saved_context_resume"}
         if self.method not in methods:
             raise ValueError(f"experiment method must be one of {sorted(methods)}")
         if self.reminder_role not in {"system", "developer", "user"}:
@@ -79,6 +79,7 @@ class ExperimentConfig:
         source = Path(path).resolve()
         value = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
         data = dict(value.get("experiment", value))
+        data.pop("tool_registry_version", None)  # Legacy YAML
         root = Path(str(data["artifact_root"]))
         if not root.is_absolute():
             root = (source.parent / root).resolve()

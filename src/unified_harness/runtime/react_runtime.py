@@ -75,6 +75,24 @@ def _validate_bootstrap(
     return turns, tool_count, seen_ids
 
 
+def _validate_saved_context_resume(
+    base_messages: list[dict[str, Any]], messages: list[dict[str, Any]],
+) -> tuple[int, int, set[str]]:
+    """Validate a compacted saved context without reintroducing a forced final answer."""
+    if messages[: len(base_messages)] != base_messages:
+        raise ValueError("saved context resume must preserve the runtime system/user messages exactly")
+    index = len(base_messages)
+    if index < len(messages) and messages[index].get("role") == "user":
+        summary = str(messages[index].get("content") or "")
+        if not summary.startswith("Runtime memory summary from earlier turns."):
+            raise ValueError("saved context resume may append only a runtime memory summary before tool rounds")
+        index += 1
+    if any(str(message.get("content") or "") == FINALIZATION_PROMPT for message in messages[index:]):
+        raise ValueError("saved context resume contains the forced-finalization prompt")
+    synthetic_base = messages[:index]
+    return _validate_bootstrap(synthetic_base, messages)
+
+
 def run_episode(
     episode: EpisodeInput,
     config: RuntimeConfig,
@@ -264,18 +282,41 @@ def run_episode(
             recorded_steps = deepcopy(resolved_resume.get("prior_steps") or [])
             recorded_tools = deepcopy(resolved_resume.get("prior_tools") or [])
             other_events = deepcopy(resolved_resume.get("prior_other_events") or [])
+            if hasattr(policy, "restore_history"):
+                policy.restore_history(recorded_steps, other_events)
             resumed_meta = {"resumed_turns": turns, "resumed_tool_calls": tool_count, "resumed_revision": revision, "message_count": len(messages)}
         else:
             bootstrap = policy.bootstrap(episode, deepcopy(base_messages), deepcopy(tools.schemas()))
-            copied_turns, copied_tools, copied_ids = _validate_bootstrap(base_messages, bootstrap.messages)
-            if copied_turns != bootstrap.copied_turns or copied_tools != bootstrap.copied_tool_calls:
-                raise ValueError("policy bootstrap declared counts do not match its messages")
+            if bootstrap.validation_mode == "assistant_tool_prefix":
+                observed_turns, observed_tools, copied_ids = _validate_bootstrap(base_messages, bootstrap.messages)
+                if observed_turns != bootstrap.copied_turns or observed_tools != bootstrap.copied_tool_calls:
+                    raise ValueError("policy bootstrap declared counts do not match its messages")
+            elif bootstrap.validation_mode == "saved_context_resume":
+                observed_turns, observed_tools, copied_ids = _validate_saved_context_resume(
+                    base_messages, bootstrap.messages,
+                )
+                if bootstrap.copied_turns < observed_turns or bootstrap.copied_tool_calls < observed_tools:
+                    raise ValueError("saved context cumulative counts are smaller than its retained messages")
+            else:
+                raise ValueError(f"unsupported bootstrap validation mode: {bootstrap.validation_mode}")
+            copied_turns = bootstrap.copied_turns
+            copied_tools = bootstrap.copied_tool_calls
             messages = deepcopy(bootstrap.messages)
             turns, tool_count, seen_tool_ids = copied_turns, copied_tools, copied_ids
+            revision = bootstrap.copied_context_revision
+            last_input_tokens = bootstrap.copied_last_input_tokens
+            last_output_tokens = bootstrap.copied_last_output_tokens
+            for key in usage:
+                usage[key] = int(bootstrap.copied_usage.get(key, 0) or 0)
             if copied_turns > 0 or bootstrap.audit:
                 other_events.append({
                     "event_type": "policy_bootstrap",
                     "copied_turns": copied_turns,
+                    "validation_mode": bootstrap.validation_mode,
+                    "copied_usage": dict(usage),
+                    "copied_last_input_tokens": last_input_tokens,
+                    "copied_last_output_tokens": last_output_tokens,
+                    "copied_context_revision": revision,
                     "copied_tool_calls": copied_tools,
                     "audit": deepcopy(bootstrap.audit),
                     "segment_idx": 0,
@@ -303,7 +344,7 @@ def run_episode(
                     summary_request = None
                 if summary_request is not None:
                     pre_messages = deepcopy(messages)
-                    summary_response, _ = request_model(
+                    summary_response, summary_meta = request_model(
                         summary_request,
                         kind="compaction",
                         active_provider=active_compaction_provider,
@@ -311,7 +352,17 @@ def run_episode(
                         timeout_limit=resolved_compaction.timeout_seconds,
                     )
                     summary_text = str(summary_response.message.get("content") or "").strip()
-                    if not summary_response.message.get("tool_calls") and summary_text:
+                    valid_summary = bool(
+                        summary_text and not summary_response.message.get("tool_calls")
+                        and summary_response.finish_reason != "length"
+                    )
+                    record_step(
+                        summary_meta, call_kind="compaction", input_msg_end=len(pre_messages),
+                        summary_messages=summary_request["messages"], transient_messages=[],
+                        accepted=valid_summary, training_eligible=valid_summary,
+                        quality_warning=not valid_summary,
+                    )
+                    if valid_summary:
                         completed_segments.append({
                             "context_revision": revision,
                             "messages": pre_messages,

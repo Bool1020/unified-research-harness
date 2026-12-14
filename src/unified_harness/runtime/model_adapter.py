@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from http.client import IncompleteRead
 import json
 import os
 from typing import Any, Protocol
@@ -187,12 +188,17 @@ class OpenAICompatibleProvider:
                 raw = json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exc:
             status_code = int(exc.code)
+            try:
+                details = exc.read(4_000).decode("utf-8", errors="replace").strip()
+            except Exception:
+                details = ""
             raise ProviderError(
-                f"provider request failed with HTTP {status_code}: {exc.reason}",
+                f"provider request failed with HTTP {status_code}: {exc.reason}"
+                + (f"; body={details}" if details else ""),
                 retryable=_http_status_is_retryable(status_code),
                 status_code=status_code,
             ) from exc
-        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (error.URLError, TimeoutError, IncompleteRead, json.JSONDecodeError) as exc:
             raise ProviderError(f"provider request failed: {exc}", retryable=True) from exc
         response = normalize_provider_response(raw)
         response.request_payload = wire_payload
@@ -395,12 +401,17 @@ class OpenAIResponsesProvider:
                 raw = json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exc:
             status_code = int(exc.code)
+            try:
+                details = exc.read(4_000).decode("utf-8", errors="replace").strip()
+            except Exception:
+                details = ""
             raise ProviderError(
-                f"provider request failed with HTTP {status_code}: {exc.reason}",
+                f"provider request failed with HTTP {status_code}: {exc.reason}"
+                + (f"; body={details}" if details else ""),
                 retryable=_http_status_is_retryable(status_code),
                 status_code=status_code,
             ) from exc
-        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (error.URLError, TimeoutError, IncompleteRead, json.JSONDecodeError) as exc:
             raise ProviderError(f"provider request failed: {exc}", retryable=True) from exc
         normalized = normalize_responses_response(raw)
         normalized.request_payload = wire_payload

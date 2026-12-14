@@ -188,7 +188,16 @@ def evaluate(
     resume_states: dict[str, dict[str, Any]] = {}
     cached_judgments: dict[str, dict[str, Any]] = {}
     if resume:
+        queries = {record.episode.id: record.episode.query for _, record in indexed_records}
+
+        def check_cache(eid: str, row: dict[str, Any], query: str | None) -> None:
+            if row.get("runtime_config_hash") != config.config_hash or query != queries[eid]:
+                raise ValueError(f"Resume config or query mismatch for {eid}. Choose new output paths.")
+
         for eid, traj in recorder.trajectories().items():
+            if eid not in queries:
+                continue
+            check_cache(eid, traj, ((traj.get("started") or {}).get("episode") or {}).get("query"))
             if traj.get("status") == "succeeded":
                 term, segs = traj.get("terminal") or {}, traj.get("segments") or []
                 cached_results[eid] = EpisodeResult(
@@ -202,7 +211,8 @@ def evaluate(
         if samples_output is not None and Path(samples_output).exists():
             for row in iter_jsonl(samples_output):
                 eid = str(row.get("episode_id") or "")
-                if eid and row.get("status") == "succeeded" and eid not in cached_results:
+                if eid in queries and row.get("status") == "succeeded" and eid not in cached_results:
+                    check_cache(eid, row, row.get("query"))
                     cached_results[eid] = EpisodeResult(
                         eid, EpisodeStatus.SUCCEEDED, str(row.get("runtime_config_hash") or config.config_hash),
                         row.get("answer"), [], dict(row.get("usage") or {}), int(row.get("turns") or 0),
@@ -211,7 +221,11 @@ def evaluate(
         if not skip_judge and judgments_output is not None and Path(judgments_output).exists():
             for row in iter_jsonl(judgments_output):
                 eid, j = str(row.get("episode_id") or ""), row.get("judgment")
-                if eid and row.get("status") == "succeeded" and isinstance(j, dict) and not j.get("judge_error") and not j.get("unscored"):
+                if eid not in cached_results or row.get("answer") != cached_results[eid].final_response:
+                    continue
+                if row.get("judge_config_hash") != judge_config_hash or row.get("runtime_config_hash") != config.config_hash:
+                    continue
+                if row.get("status") == "succeeded" and isinstance(j, dict) and not j.get("judge_error") and not j.get("unscored"):
                     cached_judgments[eid] = row
 
     pending_records: list[tuple[int, BenchmarkRecord]] = []
@@ -286,6 +300,7 @@ def evaluate(
                 if judgment_sink is not None:
                     judgment_sink.write({
                         **row,
+                        "judge_config_hash": judge_config_hash,
                         "runtime_config_hash": result.runtime_config_hash,
                     })
                 with stats_lock:

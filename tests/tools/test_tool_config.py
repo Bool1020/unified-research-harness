@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from unified_harness.tools import tools_from_dict
+from unified_harness.tools.visit import _ascii_url
 
 
 def test_tool_config_selects_tools():
@@ -157,3 +158,36 @@ def test_alibaba_python_defaults_timeout_and_ignores_kill_errors(monkeypatch):
     assert calls["create"]["request_timeout"] == 30.0
     assert calls["run_code"] == ("print('ok')", 120.0, 135.0)
     assert calls["kill_kwargs"]["request_timeout"] == 15.0
+
+
+def test_visit_normalizes_unicode_iris_for_http_clients():
+    normalized = _ascii_url("https://例子.测试/路径?q=中文")
+
+    assert normalized.isascii()
+    assert normalized.startswith("https://xn--")
+    assert "/%E8%B7%AF%E5%BE%84" in normalized
+    assert "q=%E4%B8%AD%E6%96%87" in normalized
+
+
+def test_alibaba_wall_deadline_ends_heartbeat_stream(monkeypatch):
+    import threading
+    from unified_harness.tools.python import python_tool
+
+    killed = threading.Event()
+
+    class FakeSandbox:
+        @classmethod
+        def create(cls, **kwargs):
+            return cls()
+
+        def run_code(self, *args, **kwargs):
+            killed.wait(2)
+
+        def kill(self, **kwargs):
+            killed.set()
+
+    monkeypatch.setenv("E2B_API_KEY", "fake")
+    monkeypatch.setitem(sys.modules, "e2b_code_interpreter", SimpleNamespace(Sandbox=FakeSandbox))
+    with pytest.raises(TimeoutError, match="execution exceeded"):
+        python_tool(provider="alibaba").invoke({"code": "pass"}, timeout=0.01)
+    assert killed.is_set()

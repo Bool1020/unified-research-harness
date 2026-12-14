@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable
 
-from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory, load_trajectories
+from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory, iter_trajectories, load_trajectories
 from unified_harness.schemas.sft import ValidationResult
 
 
@@ -16,7 +16,7 @@ def unwrap_trajectory(trajectory_or_list: dict[str, Any] | Iterable[dict[str, An
         return trajectory_or_list
     if isinstance(trajectory_or_list, dict):
         return None
-    rows = [r for r in trajectory_or_list if is_compact_trajectory(r)]
+    rows = list(iter_trajectories(trajectory_or_list))
     return deduplicate_trajectories(rows)[-1] if rows else None
 
 
@@ -25,7 +25,7 @@ def load_events(path: str | Path) -> list[dict[str, Any]]:
 
 
 def group_events(events: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    return {str(traj.get("episode_id", "")): [traj] for traj in deduplicate_trajectories(events)}
+    return {str(traj.get("episode_id", "")): [traj] for traj in deduplicate_trajectories(iter_trajectories(events))}
 
 
 def validate_episode(events: list[dict[str, Any]] | dict[str, Any]) -> ValidationResult:

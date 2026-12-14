@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import threading
 import subprocess
 import sys
 from typing import Any
@@ -63,11 +65,25 @@ def python_tool(
             request_timeout=create_req_timeout,
         )
         try:
-            execution = sandbox.run_code(
-                code,
-                timeout=exec_timeout,
-                request_timeout=run_req_timeout,
-            )
+            # Streaming heartbeats can indefinitely reset the SDK read timeout.
+            results: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+            def execute() -> None:
+                try:
+                    results.put((True, sandbox.run_code(
+                        code, timeout=exec_timeout, request_timeout=run_req_timeout,
+                    )))
+                except BaseException as exc:
+                    results.put((False, exc))
+
+            worker = threading.Thread(target=execute, daemon=True)
+            worker.start()
+            worker.join(timeout=exec_timeout)
+            if worker.is_alive():
+                raise TimeoutError(f"Alibaba sandbox execution exceeded {exec_timeout} seconds")
+            succeeded, execution = results.get_nowait()
+            if not succeeded:
+                raise execution
             stdout = _stream_text(getattr(getattr(execution, "logs", None), "stdout", None))
             stderr = _stream_text(getattr(getattr(execution, "logs", None), "stderr", None))
             result_text = getattr(execution, "text", None)

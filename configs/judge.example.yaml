@@ -1,8 +1,8 @@
 judge:
   # 统一官方语义 LLM Judge 配置（适用于 BrowseComp / DeepSearchQA / WideSearch）
   model: gpt-6.1-terra
-  endpoint: https://dsh2026.claxlink.top:36508/v1
-  api_key_env: NEW_API_KEY
+  endpoint: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
   api_protocol: responses
   temperature: null
   max_output_tokens: 16384

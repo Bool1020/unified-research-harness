@@ -223,6 +223,7 @@ class RuntimeConfig:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "RuntimeConfig":
         data = dict(value)
+        data.pop("tool_registry_version", None)  # Legacy YAML
         if isinstance(data.get("context"), dict):
             data["context"] = ContextPolicy.from_dict(data["context"])
         if isinstance(data.get("retry"), dict):

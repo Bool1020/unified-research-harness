@@ -145,6 +145,54 @@ class TeacherPrefixOnlyPolicy(NoGuidancePolicy):
         )
 
 
+class SavedContextResumePolicy(NoGuidancePolicy):
+    """Resume a saved, possibly compacted context after removing forced finalization."""
+
+    def __init__(self, artifact: dict[str, Any], experiment: ExperimentConfig):
+        self.artifact = deepcopy(artifact)
+        self.experiment = experiment
+
+    @property
+    def identity(self) -> dict[str, Any]:
+        artifact_raw = json.dumps(self.artifact, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return {
+            "experiment_method": self.experiment.method,
+            "experiment_config_hash": self.experiment.config_hash,
+            "resume_artifact_hash": sha256(artifact_raw.encode("utf-8")).hexdigest(),
+        }
+
+    def bootstrap(self, episode: EpisodeInput, base_messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> BootstrapResult:
+        sample_id = str(episode.metadata.get("sample_id") or episode.id)
+        if self.artifact.get("episode_id") not in {episode.id, sample_id}:
+            raise ValueError("saved context artifact episode_id does not match episode")
+        if self.artifact.get("query") != episode.query:
+            raise ValueError("saved context artifact query does not match episode")
+        if self.experiment.expected_effort and self.artifact.get("expected_effort") != self.experiment.expected_effort:
+            raise ValueError("saved context artifact effort mismatch")
+        return BootstrapResult(
+            messages=deepcopy(base_messages) + deepcopy(self.artifact.get("resume_messages") or []),
+            copied_turns=int(self.artifact.get("copied_turns", 0) or 0),
+            copied_tool_calls=int(self.artifact.get("copied_tool_calls", 0) or 0),
+            copied_usage=deepcopy(self.artifact.get("copied_usage") or {}),
+            copied_context_revision=int(self.artifact.get("copied_context_revision", 0) or 0),
+            copied_last_input_tokens=(
+                int(self.artifact["copied_last_input_tokens"])
+                if self.artifact.get("copied_last_input_tokens") is not None else None
+            ),
+            copied_last_output_tokens=(
+                int(self.artifact["copied_last_output_tokens"])
+                if self.artifact.get("copied_last_output_tokens") is not None else None
+            ),
+            validation_mode="saved_context_resume",
+            audit={
+                "source_runtime_config_hash": self.artifact.get("source_runtime_config_hash"),
+                "source_event_hash": self.artifact.get("source_event_hash"),
+                "forced_final_removed": bool(self.artifact.get("forced_final_removed")),
+                "retained_message_count": len(self.artifact.get("resume_messages") or []),
+            },
+        )
+
+
 class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
     def __init__(
         self, artifact: dict[str, Any], experiment: ExperimentConfig,
@@ -160,6 +208,14 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
         self.current_contract: dict[str, Any] | None = None
         self.current_reminder = ""
         self.permanent_fallback = False
+
+    def restore_history(self, steps: list[dict[str, Any]], events: list[dict[str, Any]]) -> None:
+        self.permanent_fallback = any(e["event_type"] == "guidance_fallback" for e in events)
+        for step in reversed(steps):
+            contract = (step.get("turn_plan_audit") or {}).get("contract")
+            if contract and step.get("accepted"):
+                self.previous_contract = deepcopy(contract)
+                break
 
     def prepare_turn(self, snapshot: RuntimeSnapshot) -> TurnPlan:
         if self.permanent_fallback:

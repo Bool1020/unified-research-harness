@@ -22,6 +22,11 @@ class BootstrapResult:
     messages: list[dict[str, Any]]
     copied_turns: int = 0
     copied_tool_calls: int = 0
+    copied_usage: dict[str, int] = field(default_factory=dict)
+    copied_context_revision: int = 0
+    copied_last_input_tokens: int | None = None
+    copied_last_output_tokens: int | None = None
+    validation_mode: str = "assistant_tool_prefix"
     audit: dict[str, Any] = field(default_factory=dict)
 
 

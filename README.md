@@ -321,7 +321,7 @@ python scripts/export_sft.py runs/events.jsonl --output-dir exports
 
 Outputs:
 
-- `sft_step.jsonl`: one sample per accepted agent call using the canonical captured request.
+- `sft_step.jsonl` includes accepted agent calls and valid summary calls. Filter on `call_kind` (`agent` or `compaction`) to select either group. Truncated summaries are excluded.
 - `sft_step_eligible.jsonl`: the subset approved for training by the group-3 guard.
 - `sft_episode.jsonl`: complete successful histories without context revision.
 - `rejected.jsonl`: excluded trajectories with explicit reason codes.
@@ -332,13 +332,15 @@ Step export is recommended for long runs because it remains faithful across cont
 
 ## Event log and token accounting
 
-Every event contains an episode ID, monotonic sequence number, context revision, timestamp, and `runtime_config_hash`. An `llm_call` additionally contains:
+New JSONL logs use `compact-trajectory-v1`. Each episode writes a single row at completion or handled failure. An abrupt process termination can lose the in-flight episode. Use a separate output path per model, dataset, tool configuration and guidance experiment.
 
-- canonical `request` and exact `provider_request`;
-- raw provider response and normalized assistant response;
-- accepted/rejected status and finish reason;
-- `input_tokens`, `output_tokens`, `total_tokens`, and `reasoning_tokens`;
-- retry errors when a provider call fails.
+- `segments` stores the canonical message history for each context revision.
+- `steps` references message slices and records request parameters, transient guidance, accepted status, finish reason, usage and normalized responses. Summary calls retain their own input messages.
+- `other_events` includes fallback and forced-finalization markers. `terminal` contains the final answer, status, counts and cumulative usage. The compact format does not retain every raw provider payload or retry.
+
+Run the same `scripts/evaluate.py` command with `--resume` to reuse successful episodes and resume incomplete trajectories from the last complete tool round. Keep the same output paths and configuration. Legacy per-event JSONL files remain readable for validation, training export and prefix creation. Use new output paths for recording.
+
+To continue a turn-limited episode with a larger budget, run `python scripts/build_resume_artifacts.py --events runs/events.jsonl --ids SAMPLE_ID --output-dir artifacts/resume`. Set `experiment.method` to `saved_context_resume` and `experiment.artifact_root` to the artifact directory relative to the experiment YAML. This removes the forced closing prompt and answer and preserves previous usage, turn counts and tool counts.
 
 `reasoning_tokens` is already included in provider output/total token counts; do not add it to `total_tokens` again.
 

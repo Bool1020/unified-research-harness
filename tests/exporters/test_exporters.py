@@ -67,3 +67,61 @@ def test_episode_export_preserves_runtime_finalization_message():
     assert [message["role"] for message in episodes[0]["messages"]] == [
         "system", "user", "assistant", "tool", "user", "assistant"
     ]
+
+
+def test_step_export_includes_only_successful_compaction_calls():
+    base = {
+        "episode_id": "compact-export",
+        "runtime_config_hash": "h",
+    }
+    request = {
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "system", "content": "summarize"},
+            {"role": "user", "content": "older history"},
+        ],
+    }
+    events = [
+        {**base, "sequence": 1, "event_type": "episode_started"},
+        {
+            **base,
+            "sequence": 2,
+            "event_type": "llm_call",
+            "call_kind": "compaction",
+            "accepted": True,
+            "request": request,
+            "response": {"role": "assistant", "content": "faithful memory"},
+            "finish_reason": "stop",
+        },
+        {
+            **base,
+            "sequence": 3,
+            "event_type": "llm_call",
+            "call_kind": "compaction",
+            "accepted": True,
+            "request": request,
+            "response": {"role": "assistant", "content": "truncated"},
+            "finish_reason": "length",
+        },
+        {
+            **base,
+            "sequence": 4,
+            "event_type": "episode_finished",
+            "status": "succeeded",
+            "result": {
+                "messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "q"},
+                    {"role": "assistant", "content": "answer"},
+                ]
+            },
+        },
+    ]
+
+    steps, rejected = export_step_samples(events)
+
+    assert rejected is None
+    assert len(steps) == 1
+    assert steps[0]["call_kind"] == "compaction"
+    assert steps[0]["training_eligible"] is True
+    assert steps[0]["assistant"]["content"] == "faithful memory"
