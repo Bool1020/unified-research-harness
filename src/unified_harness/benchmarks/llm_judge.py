@@ -599,7 +599,7 @@ def summarize_judgments(benchmark: str, records: Sequence[dict[str, Any]]) -> di
 
 def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, Any]]:
     """从评测报告 JSON、增量采样 JSONL 或精简轨迹 JSONL(.gz) 加载待评测回答记录。"""
-    from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory
+    from unified_harness.runtime.recorder import deduplicate_trajectories, is_compact_trajectory, iter_trajectories
     import gzip
 
     def _from_compact(rec: dict[str, Any], source: str) -> dict[str, Any]:
@@ -608,13 +608,29 @@ def load_saved_response_records(paths: Sequence[str | Path]) -> list[dict[str, A
         return {
             "episode_id": rec.get("episode_id"), "status": rec.get("status"),
             "answer": term.get("final_response"), "runtime_config_hash": rec.get("runtime_config_hash"),
-            "metadata": meta, "source": source,
+            "metadata": meta, "source": source, "sample_id": meta.get("sample_id") or rec.get("episode_id"),
         }
 
     loaded: list[dict[str, Any]] = []
     for raw_path in paths:
         path = Path(raw_path)
-        text = (gzip.open(path, "rt", encoding="utf-8").read() if path.suffix == ".gz" else path.read_text(encoding="utf-8")).strip()
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as stream:
+            first = next((line for line in stream if line.strip()), "")
+            if not first:
+                continue
+            try:
+                header = json.loads(first)
+            except json.JSONDecodeError:
+                header = None  # Pretty-printed JSON report.
+            if isinstance(header, dict) and (header.get("event_type") or is_compact_trajectory(header)):
+                from itertools import chain
+
+                rows = chain([header], (json.loads(line) for line in stream if line.strip()))
+                attempts = (rec for rec in iter_trajectories(rows) if rec.get("terminal"))
+                loaded.extend(_from_compact(rec, str(path)) for rec in deduplicate_trajectories(attempts))
+                continue
+            text = (first + stream.read()).strip()
         if not text:
             continue
         # 优先按完整 JSON 解析；若失败则按逐行 JSONL 采样记录或精简轨迹解析
@@ -703,14 +719,23 @@ def grade_saved_responses(
         episode_id = str(record["episode_id"])
         source = str(record.get("source") or "")
         cache_key = (source, episode_id)
-        if cache_key in cached:
-            ordered_results[index] = cached[cache_key]
-            return
-
         sample_id = str(record.get("sample_id") or episode_id)
         dataset_item = dataset_records.get(sample_id)
         if dataset_item is None:
             raise ValueError(f"sample {sample_id!r} for episode {episode_id!r} is not found in dataset")
+
+        identity = [
+            benchmark, judge_model, judge_config_hash, record.get("runtime_config_hash"),
+            sample_id, dataset_item.episode.query, dataset_item.reference,
+            record.get("answer"), record.get("status") or record.get("agent_status"),
+        ]
+        fingerprint = sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+        prior = cached.get(cache_key) or {}
+        prior_judgment = prior.get("judgment") or {}
+        if (prior.get("input_hash") == fingerprint and prior_judgment
+                and not prior_judgment.get("judge_error") and not prior_judgment.get("unscored")):
+            ordered_results[index] = prior
+            return
 
         metadata = dict(dataset_item.episode.metadata)
         if isinstance(record.get("metadata"), dict):
@@ -731,6 +756,7 @@ def grade_saved_responses(
         )
         judgment = judge(episode_result, dataset_item.reference)
         output_row = {
+            "input_hash": fingerprint,
             "source": source,
             "runtime_config_hash": record.get("runtime_config_hash"),
             "episode_id": episode_id,

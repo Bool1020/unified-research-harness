@@ -380,3 +380,43 @@ def test_xbench_search_samples_raw_query_and_uses_final_answer_for_judging(tmp_p
     )
     assert offline["records"][0]["episode_id"] == "101:1"
     assert offline["summary"]["matched"] == 1
+
+
+def test_legacy_event_regrade_uses_only_terminal_answers(tmp_path):
+    import gzip
+
+    rows = [
+        {"episode_id": "a", "event_type": "episode_started"},
+        {"episode_id": "b", "event_type": "episode_started"},
+        {"episode_id": "a", "event_type": "llm_call", "call_kind": "agent"},
+        {"episode_id": "a", "event_type": "episode_finished", "status": "succeeded",
+         "result": {"final_response": "correct"}},
+        {"episode_id": "a", "event_type": "episode_started"},
+        {"episode_id": "a", "event_type": "episode_failed", "status": "failed"},
+    ]
+    path = tmp_path / "legacy.jsonl.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as stream:
+        for row in rows:
+            stream.write(json.dumps(row) + "\n")
+    saved = load_saved_response_records([path])
+    assert [(r["episode_id"], r["answer"]) for r in saved] == [("a", "correct")]
+
+
+def test_regrade_checkpoint_invalidated_by_answer_or_judge_change(tmp_path):
+    dataset = tmp_path / "xbench.jsonl"
+    dataset.write_text('{"id":"sample","query":"question","answer":"reference"}\n')
+    item = next(iter(XBenchSearchAdapter().load(dataset)))
+    calls = []
+
+    def judge(result, reference):
+        calls.append(result.final_response)
+        return {"score": 1.0, "matched": True}
+
+    for answer, cfg in [("a", "first"), ("a", "first"), ("b", "first"), ("b", "second")]:
+        grade_saved_responses(
+            "xbench-search", dataset_records={"sample": item},
+            response_records=[{"episode_id": "sample", "answer": answer, "status": "succeeded"}],
+            judge=judge, judge_model="fake", judge_config_hash=cfg,
+            incremental_output=tmp_path / "checkpoint.jsonl", resume=True,
+        )
+    assert calls == ["a", "b", "b"]
