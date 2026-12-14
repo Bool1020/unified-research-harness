@@ -78,16 +78,18 @@ def test_alibaba_python_executes_and_destroys_sandbox(monkeypatch):
             calls["create"] = kwargs
             return cls()
 
-        def run_code(self, code, timeout=None):
+        def run_code(self, code, timeout=None, request_timeout=None):
             calls["run_code"] = (code, timeout)
+            calls["run_request_timeout"] = request_timeout
             return SimpleNamespace(
                 logs=SimpleNamespace(stdout=["hello\n"], stderr=[]),
                 text=None,
                 error=None,
             )
 
-        def kill(self):
+        def kill(self, **kwargs):
             calls["killed"] = True
+            calls["kill_kwargs"] = kwargs
 
     monkeypatch.setenv("E2B_API_KEY", "e2b_test")
     monkeypatch.setitem(
@@ -111,4 +113,48 @@ def test_alibaba_python_executes_and_destroys_sandbox(monkeypatch):
     assert calls["create"]["api_key"] == "e2b_test"
     assert calls["create"]["template"] == "code-interpreter-v1"
     assert calls["run_code"] == ("print('hello')", 30)
+    assert calls["create"]["request_timeout"] == 30.0
+    assert calls["run_request_timeout"] == 45.0
     assert calls["killed"] is True
+    assert calls["kill_kwargs"]["request_timeout"] == 15.0
+
+
+def test_alibaba_python_defaults_timeout_and_ignores_kill_errors(monkeypatch):
+    calls = {}
+
+    class FakeSandbox:
+        @classmethod
+        def create(cls, **kwargs):
+            calls["create"] = kwargs
+            return cls()
+
+        def run_code(self, code, timeout=None, request_timeout=None):
+            calls["run_code"] = (code, timeout, request_timeout)
+            return SimpleNamespace(
+                logs=SimpleNamespace(stdout=["ok\n"], stderr=[]),
+                text=None,
+                error=None,
+            )
+
+        def kill(self, **kwargs):
+            calls["kill_kwargs"] = kwargs
+            raise TimeoutError("kill timed out")
+
+    monkeypatch.setenv("E2B_API_KEY", "e2b_test")
+    monkeypatch.setitem(
+        sys.modules,
+        "e2b_code_interpreter",
+        SimpleNamespace(Sandbox=FakeSandbox),
+    )
+    registry = tools_from_dict({
+        "tools": {
+            "enabled": ["python"],
+            "python": {"provider": "alibaba"},
+        }
+    })
+    result = registry.execute("python", {"code": "print('ok')"}, timeout=None)
+
+    assert result == {"exit_code": 0, "stdout": "ok\n", "stderr": ""}
+    assert calls["create"]["request_timeout"] == 30.0
+    assert calls["run_code"] == ("print('ok')", 120.0, 135.0)
+    assert calls["kill_kwargs"]["request_timeout"] == 15.0
