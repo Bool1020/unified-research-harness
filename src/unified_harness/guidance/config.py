@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from unified_harness.runtime.config import RetryPolicy
+from unified_harness.runtime.config import RetryPolicy, RuntimeConfig
 
 
 @dataclass(frozen=True)
@@ -46,11 +46,22 @@ class ExperimentConfig:
     max_guided_candidates: int = 3
     controller: GuidanceCallConfig | None = None
     guard: GuidanceCallConfig | None = None
+    teacher_visibility: str = "full_trajectory"
+    teacher_runtime: RuntimeConfig | None = None
 
     def __post_init__(self) -> None:
         methods = {"teacher_prefix_only", "trajectory_funnel_teacher_prefix", "saved_context_resume"}
         if self.method not in methods:
             raise ValueError(f"experiment method must be one of {sorted(methods)}")
+        if self.teacher_visibility not in {"full_trajectory", "next_turn"}:
+            raise ValueError("teacher_visibility must be full_trajectory or next_turn")
+        if self.teacher_runtime is not None:
+            if self.method != "trajectory_funnel_teacher_prefix":
+                raise ValueError("teacher continuation requires guided mode")
+            extra = self.teacher_runtime.extra_body
+            effort = (extra.get("reasoning") or {}).get("effort") or extra.get("reasoning_effort")
+            if self.expected_effort and effort and effort != self.expected_effort:
+                raise ValueError("teacher continuation effort mismatch")
         if self.reminder_role not in {"system", "developer", "user"}:
             raise ValueError("reminder_role must be system, developer, or user")
         if not 1 <= self.max_guided_candidates <= 3:
@@ -60,6 +71,9 @@ class ExperimentConfig:
 
     def canonical_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        if self.method != "trajectory_funnel_teacher_prefix":
+            data.pop("teacher_runtime")
+            data.pop("teacher_visibility")
         # Storage location is operational, not experimental semantics. The
         # factory separately fingerprints artifact contents.
         data["artifact_root"] = "<artifact-root>"
@@ -80,6 +94,8 @@ class ExperimentConfig:
         value = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
         data = dict(value.get("experiment", value))
         data.pop("tool_registry_version", None)  # Legacy YAML
+        if runtime_path := data.pop("teacher_runtime_config", None):
+            data["teacher_runtime"] = RuntimeConfig.from_yaml(source.parent / runtime_path)
         root = Path(str(data["artifact_root"]))
         if not root.is_absolute():
             root = (source.parent / root).resolve()

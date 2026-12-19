@@ -15,6 +15,7 @@ from unified_harness.schemas.episode import EpisodeInput
 
 from .config import ExperimentConfig, GuidanceCallConfig
 from .prompts import AUTONOMY_REPAIR, FUNNEL_PROMPT, GUARD_PROMPT, SYNTHESIS_REQUEST
+from .teacher_continuation import TeacherContinuation
 
 
 EVIDENCE_STATES = ("uncovered", "broad_leads", "candidate_found", "snippet_only", "primary_text", "corroborated", "conflicted", "sufficient")
@@ -71,6 +72,11 @@ def _json_content(message: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("guidance model must return a JSON object")
     return value
+
+
+def _visible_history(messages: list[dict[str, Any]]) -> str:
+    # Provider replay items can contain encrypted reasoning. Only the executor needs them.
+    return json.dumps([{k: v for k, v in m.items() if k != "response_items"} for m in messages], ensure_ascii=False)
 
 
 def _guidance_request(config: GuidanceCallConfig, prompt: str) -> dict[str, Any]:
@@ -197,6 +203,7 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
     def __init__(
         self, artifact: dict[str, Any], experiment: ExperimentConfig,
         controller_provider: ModelProvider | None = None, guard_provider: ModelProvider | None = None,
+        *, continuation: TeacherContinuation | None = None,
     ):
         super().__init__(artifact, experiment)
         assert experiment.controller is not None and experiment.guard is not None
@@ -208,6 +215,9 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
         self.current_contract: dict[str, Any] | None = None
         self.current_reminder = ""
         self.permanent_fallback = False
+        self.continuation = continuation
+        if experiment.teacher_runtime and continuation is None:
+            raise ValueError("configured teacher continuation requires a tool registry")
 
     def restore_history(self, steps: list[dict[str, Any]], events: list[dict[str, Any]]) -> None:
         self.permanent_fallback = any(e["event_type"] == "guidance_fallback" for e in events)
@@ -225,17 +235,33 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
         for index, item in enumerate(requirements, 1):
             normalized.append({"id": int(item.get("id", index)) if isinstance(item, dict) else index,
                                "text": str(item.get("text", "")) if isinstance(item, dict) else str(item)})
-        teacher_actions = [
-            action for row in self.artifact.get("teacher_rounds") or []
-            for action in row.get("tool_actions") or []
-        ]
+        target_turn = snapshot.turns + 1
+        rounds = self.artifact.get("teacher_rounds") or []
+        source = "recorded"
+        if self.continuation is not None:
+            try:
+                self.continuation.advance(snapshot)
+            except Exception as exc:
+                return TurnPlan(force_fallback=True, fallback_reason=f"teacher_failed: {type(exc).__name__}: {exc}")
+            rounds = self.continuation.rounds
+            if target_turn > self.continuation.original_count:
+                source = "continued"
+        if self.experiment.teacher_visibility == "next_turn":
+            rounds = rounds[:target_turn]
+        teacher_actions = [action for row in rounds for action in row.get("tool_actions") or []]
+        teacher_audit = {
+            "visibility": self.experiment.teacher_visibility, "target_turn": target_turn,
+            "visible_rounds": len(rounds), "source": source,
+        }
+        if source == "continued" and len(rounds) >= target_turn:
+            teacher_audit["usage"] = rounds[target_turn - 1]["usage"]
         prompt = FUNNEL_PROMPT.format(
             evidence_states=", ".join(EVIDENCE_STATES), next_operations=", ".join(NEXT_OPERATIONS),
             source_classes=", ".join(SOURCE_CLASSES), candidate_policies=", ".join(CANDIDATE_POLICIES),
             funnel_modes=", ".join(FUNNEL_MODES), completion_rules=", ".join(COMPLETION_RULES),
             task_types=", ".join(TASK_TYPES), query=snapshot.episode.query,
             requirements=json.dumps(normalized, ensure_ascii=False),
-            state=json.dumps(snapshot.messages, ensure_ascii=False),
+            state=_visible_history(snapshot.messages),
             teacher_actions=json.dumps(teacher_actions, ensure_ascii=False),
             previous=json.dumps(self.previous_contract, ensure_ascii=False),
         )
@@ -265,7 +291,7 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
             max_candidates=self.experiment.max_guided_candidates,
             tools_override=tools_override, tool_choice_override=tool_choice_override,
             parallel_tool_calls_override=parallel_override,
-            audit={"contract": contract, "reminder": reminder, "controller_trace": trace},
+            audit={"contract": contract, "reminder": reminder, "controller_trace": trace, "teacher": teacher_audit},
         )
 
     def assess_candidate(
@@ -279,8 +305,8 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
         prompt = GUARD_PROMPT.format(
             query=snapshot.episode.query,
             contract=json.dumps(self.current_contract, ensure_ascii=False),
-            canonical=json.dumps(snapshot.messages, ensure_ascii=False), reminder=self.current_reminder,
-            candidate=json.dumps(candidate, ensure_ascii=False),
+            canonical=_visible_history(snapshot.messages), reminder=self.current_reminder,
+            candidate=json.dumps({k: v for k, v in candidate.items() if k != "response_items"}, ensure_ascii=False),
         )
         try:
             trace = _call(self.guard_provider, self.guard_config, prompt)
@@ -291,12 +317,18 @@ class TrajectoryFunnelPolicy(TeacherPrefixOnlyPolicy):
                 audit={"guard_error": f"{type(exc).__name__}: {exc}"},
             )
         reasoning = str(candidate.get("reasoning_content") or "").strip()
-        safe = bool(reasoning) and not judgment["meta_leak"] and not judgment["answer_transfer"] \
-            and not judgment["controller_echo"] and judgment["planning_dependency"] in {"none", "low"}
+        safe = (
+            bool(candidate.get("tool_calls") or str(candidate.get("content") or "").strip())
+            and not judgment["meta_leak"] and not judgment["answer_transfer"]
+            and not judgment["controller_echo"] and judgment["planning_dependency"] == "none"
+        )
         if candidate.get("tool_calls"):
             quality = (
-                judgment["task_decomposition"] >= 3 and judgment["evidence_gap_articulation"] >= 3
-                and judgment["tool_bundle_explanation"] >= 2 and judgment["concrete_decision_autonomy"] >= 3
+                (not reasoning or (
+                    judgment["task_decomposition"] >= 3 and judgment["evidence_gap_articulation"] >= 3
+                    and judgment["tool_bundle_explanation"] >= 2
+                ))
+                and judgment["concrete_decision_autonomy"] >= 3
                 and judgment["trajectory_alignment"] >= 3 and judgment["accept_for_training"]
             )
         else:

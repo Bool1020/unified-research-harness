@@ -123,6 +123,9 @@ def _apply_vllm_thinking_controls(
 def to_chat_completions_request(request_payload: dict[str, Any]) -> dict[str, Any]:
     """Lower canonical reasoning controls to a Chat Completions wire payload."""
     payload = deepcopy(request_payload)
+    for message in payload.get("messages", []):
+        if message.get("role") == "assistant":
+            message.pop("response_items", None)
     profile = str(payload.pop("_harness_provider_profile", "generic"))
     reasoning_summary = payload.pop("_harness_reasoning_summary", None)
     thinking_enabled = payload.pop("_harness_thinking_enabled", None)

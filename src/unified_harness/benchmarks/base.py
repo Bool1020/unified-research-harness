@@ -189,10 +189,17 @@ def evaluate(
     cached_judgments: dict[str, dict[str, Any]] = {}
     if resume:
         queries = {record.episode.id: record.episode.query for _, record in indexed_records}
+        episodes = {record.episode.id: record.episode for _, record in indexed_records}
 
         def check_cache(eid: str, row: dict[str, Any], query: str | None) -> None:
             if row.get("runtime_config_hash") != config.config_hash or query != queries[eid]:
                 raise ValueError(f"Resume config or query mismatch for {eid}. Choose new output paths.")
+            metadata = (row.get("terminal") or row).get("metadata") or {}
+            saved = metadata.get("experiment") or {}
+            current = policy_factory(episodes[eid]).identity if policy_factory else {}
+            if "trajectory_funnel_teacher_prefix" in (saved.get("experiment_method"), current.get("experiment_method")):
+                if saved != current:
+                    raise ValueError(f"Resume guidance or teacher mismatch for {eid}. Choose new output paths.")
 
         for eid, traj in recorder.trajectories().items():
             if eid not in queries:

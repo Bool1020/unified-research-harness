@@ -24,4 +24,6 @@ benchmarks/*.csv
 benchmarks/widesearch_gold/
 /test.json
 configs/runtime.local.yaml
+configs/experiment.hint.xbench.local.yaml
+*.jsonl.teacher/
 benchmarks/xbench-search/

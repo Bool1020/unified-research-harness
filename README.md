@@ -305,6 +305,23 @@ Edit only the controller/guard model settings and environment-variable names in 
 
 Copied teacher rounds count against `max_turns` and copied calls count against `max_tool_calls`. Reserve one final synthesis turn when choosing budgets—for example, 30 total search rounds require `max_turns: 31`.
 
+### Limit teacher visibility and continue research
+
+The original group 3 configuration exposes all recorded teacher tool actions to the controller. To restrict hints to the next turn and enable live teacher calls, copy `configs/experiment.prefix-funnel.yaml` and add these fields under `experiment` alongside the controller and guard settings.
+
+```yaml
+  teacher_visibility: next_turn
+  teacher_runtime_config: runtime.gpt.example.yaml
+```
+
+The runtime path is relative to the experiment YAML. Match the teacher model and reasoning effort to the artifacts. Build artifacts from complete GPT event logs where possible. A prefix-only artifact will require live generation immediately after the copied prefix.
+
+After the executor has completed n rounds (including copied rounds), the controller can inspect teacher actions through round n+1. A parallel tool bundle counts as one round. The executor receives a temporary reminder. The teacher's subsequent tool results, reasoning and answer remain private.
+
+Setting `teacher_runtime_config` enables additional **billable model and tool calls**. When no recorded tool round remains, the teacher resumes from its last closed tool round, excludes the old final answer and performs one more verification round. It uses its own history and the configured tools. Each completed extension is saved under `<events path>.teacher/`. Retain that directory for resume. The teacher has its own token accounting and turn limit. If it cannot produce another tool round, the executor continues independently and records a guidance fallback. Forced finalization never asks for a hint.
+
+Guard checks apply even with missing or encrypted reasoning. Acceptance requires a visible action or answer, no detected leaks or controller echo, and `planning_dependency: none`. Training eligibility still depends on the quality of the visible evidence and decisions.
+
 ## Validate and export trajectories
 
 Validate event ordering, tool-call pairing, reasoning preservation, terminal state, and truncation:

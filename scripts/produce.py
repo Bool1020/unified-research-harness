@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -47,7 +48,10 @@ def main() -> int:
 
     config = RuntimeConfig.from_yaml(args.config)
     experiment = ExperimentConfig.from_yaml(args.experiment_config) if args.experiment_config else None
-    policy_factory = ExperimentPolicyFactory(experiment) if experiment else None
+    policy_factory = ExperimentPolicyFactory(
+        experiment, tools_factory=lambda: tools_from_yaml(args.tools_config),
+        checkpoint_root=Path(str(args.events) + ".teacher"),
+    ) if experiment else None
     runner = BatchRunner(
         config=config,
         tools_factory=lambda: tools_from_yaml(args.tools_config),

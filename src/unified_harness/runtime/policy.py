@@ -15,6 +15,7 @@ class RuntimeSnapshot:
     tool_calls: int
     usage: dict[str, int]
     tools: list[dict[str, Any]]
+    remaining_seconds: float | None = None
 
 
 @dataclass

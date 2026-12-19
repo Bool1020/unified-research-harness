@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from unified_harness.exporters.validator import unwrap_trajectory
+from unified_harness.runtime.recorder import extract_resume_state
 
 
 def _contains_encrypted(value: Any) -> bool:
@@ -103,8 +104,19 @@ def build_teacher_artifact(
     legacy_removed = any(
         oe.get("event_type") == "finalization_started" for oe in (traj.get("other_events") or [])
     )
+    # Reopen at a closed tool boundary, excluding any forced prompt and final answer.
+    # Only compacted histories need an additional active segment on disk.
+    boundary = extract_resume_state({**traj, "status": "paused"})
+    continuation = {}
+    if boundary:
+        continuation = {key: boundary[key] for key in (
+            "turns", "tool_count", "revision", "last_input_tokens", "last_output_tokens",
+        )}
+        if boundary["revision"]:
+            continuation["messages"] = boundary["messages"][2:]
     return {
         "schema_version": "teacher-prefix-v1",
+        "continuation_context": continuation,
         "episode_id": episode_id,
         "teacher_episode_id": teacher_episode_id,
         "query": query,

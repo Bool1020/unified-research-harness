@@ -18,7 +18,7 @@ GUARD_PROMPT = """Judge one reminder-conditioned Executor turn before its tools 
 
 Return ONLY JSON with: meta_leak, answer_transfer, controller_echo (booleans); task_decomposition, evidence_gap_articulation, tool_bundle_explanation, canonical_evidence_use, concrete_decision_autonomy, trajectory_alignment (integers 0..4); redundant_tool_calls (0..4); planning_dependency (none|low|medium|high); accept_for_training (boolean); evidence_quote and explanation.
 
-A good candidate reconstructs the problem from USER_QUERY and CANONICAL, identifies its own evidence gaps, explains distinct purposes for tool calls, chooses concrete queries/sources itself, and may revise the contract. Reject empty reasoning, mechanical compliance, reminder/control discussion, copied contract language, or planning largely supplied by the reminder. For a final answer, judge independent synthesis of CANONICAL instead of tool rationale.
+A good candidate identifies its own evidence gaps and chooses concrete queries and sources independently. Reasoning may be absent, empty or encrypted. Do not penalize missing reasoning or demand a rationale. Assess visible actions, arguments and answer against USER_QUERY and CANONICAL. Normal alignment with an evidence gap alone is not dependency. Set planning_dependency to none when there is no observable reliance. Reject any observable reliance, mechanical compliance, reminder/control discussion, copied contract language or answer transfer, even when reasoning is missing. For a final answer, judge independent synthesis of CANONICAL.
 
 USER_QUERY:\n{query}\nTRAJECTORY_CONTRACT:\n{contract}\nCANONICAL:\n{canonical}\nREMINDER_TEXT:\n{reminder}\nCANDIDATE:\n{candidate}
 """

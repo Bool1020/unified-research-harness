@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 
 from fake_provider import FakeProvider, raw_response
 from unified_harness.exporters import export_episode_samples, export_step_samples, validate_episode
@@ -8,6 +9,8 @@ from unified_harness.guidance.config import ExperimentConfig, GuidanceCallConfig
 from unified_harness.guidance.policies import SavedContextResumePolicy, TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
 from unified_harness.guidance.saved_context import build_saved_context_artifact
 from unified_harness.guidance.teacher_prefix import build_teacher_artifact
+from unified_harness.guidance.teacher_continuation import TeacherContinuation
+from unified_harness.runtime.policy import RuntimeSnapshot
 from unified_harness.runtime import MemoryEventRecorder, RuntimeConfig, Tool, ToolRegistry, run_episode
 from unified_harness.runtime.config import RetryPolicy
 from unified_harness.schemas.episode import EpisodeInput, EpisodeStatus
@@ -55,7 +58,7 @@ def contract():
     }
 
 
-def guard(*, accept=True, dependency="low"):
+def guard(*, accept=True, dependency="none"):
     score = 4 if accept else 1
     return {
         "meta_leak": False, "answer_transfer": False, "controller_echo": False,
@@ -352,3 +355,110 @@ def test_group3_all_unsafe_candidates_trigger_permanent_baseline_fallback():
     accepted = [st for st in traj["steps"] if st.get("accepted")]
     assert accepted[0]["fallback_baseline"] is True
     assert accepted[1]["transient_messages"] == []
+
+
+def _guided_config(**kwargs):
+    return ExperimentConfig(
+        method="trajectory_funnel_teacher_prefix", artifact_root="/unused",
+        controller=guidance_config(), guard=guidance_config(), **kwargs,
+    )
+
+
+def _snapshot(n):
+    return RuntimeSnapshot(EpisodeInput("sample", "research this"), [
+        {"role": "user", "content": "executor-only evidence"},
+    ], n, n, {}, [])
+
+
+@pytest.mark.parametrize("visibility, rounds", [("next_turn", 2), ("full_trajectory", 4)])
+def test_hint_visibility(visibility, rounds):
+    teacher = artifact(prefix=False)
+    teacher["teacher_rounds"] = [
+        {"tool_actions": [{"name": "echo", "arguments": f"private-{i}"}]} for i in range(1, 5)
+    ]
+    controller = FakeProvider([json_response(contract())])
+    policy = TrajectoryFunnelPolicy(teacher, _guided_config(teacher_visibility=visibility), controller, FakeProvider([]))
+    plan = policy.prepare_turn(_snapshot(1))
+    prompt = controller.requests[0]["messages"][-1]["content"]
+    assert "executor-only evidence" in prompt
+    assert [i for i in range(1, 5) if f"private-{i}" in prompt] == list(range(1, rounds + 1))
+    assert "private-" not in str(plan.transient_messages)
+
+
+@pytest.mark.parametrize("violation", [
+    {}, {"meta_leak": True}, {"answer_transfer": True}, {"controller_echo": True},
+    {"planning_dependency": "low"}, {"planning_dependency": "high"},
+])
+def test_empty_reasoning_guard_still_checks_leak_and_dependency(violation):
+    judgment = {**guard(), "tool_bundle_explanation": 0, **violation}
+    reviewer = FakeProvider([json_response(judgment)])
+    policy = TrajectoryFunnelPolicy(artifact(), _guided_config(), FakeProvider([json_response(contract())]), reviewer)
+    snap = _snapshot(1)
+    candidate = {"role": "assistant", "reasoning_content": "", "tool_calls": [
+        {"id": "t1", "function": {"name": "echo", "arguments": "{}"}},
+    ], "response_items": [{"type": "reasoning", "encrypted_content": "opaque-test"}]}
+    assessment = policy.assess_candidate(snap, policy.prepare_turn(snap), candidate, 1)
+    assert assessment.safe == assessment.training_eligible == assessment.accept_immediately == (not violation)
+    assert "opaque-test" not in str(reviewer.requests)
+
+
+def _tool_response(cid, value):
+    return raw_response({"role": "assistant", "tool_calls": [{
+        "type": "function", "id": cid, "function": {"name": "echo", "arguments": json.dumps({"value": value})},
+    }]}, "tool_calls")
+
+
+def test_teacher_extends_on_demand_and_restores_private_checkpoint(tmp_path):
+    teacher = artifact()
+    teacher["teacher_rounds"] = [
+        {"assistant": teacher["prefix_messages"][0], "tool_messages": teacher["prefix_messages"][1:],
+         "tool_actions": [{"name": "echo", "arguments": "seed"}]},
+        {"assistant": {"role": "assistant", "content": "hidden final"}, "terminal": True, "tool_actions": []},
+    ]
+    cfg = _guided_config(teacher_runtime=runtime_config(), teacher_visibility="next_turn")
+    executions = []
+    tools = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda value: executions.append(value) or "private result")])
+    provider = FakeProvider([_tool_response("t2", "private second"), _tool_response("t3", "private third")])
+    checkpoint = tmp_path / "teacher.json"
+
+    def continuation():
+        return TeacherContinuation(teacher, cfg.teacher_runtime, tools, checkpoint=checkpoint, provider=provider)
+
+    controller = FakeProvider([json_response(contract()), json_response(contract())])
+    policy = TrajectoryFunnelPolicy(teacher, cfg, controller, FakeProvider([json_response(guard())]),
+                                    continuation=continuation())
+    recorder = MemoryEventRecorder()
+    executor = FakeProvider([raw_response({"role": "assistant", "content": "independent answer"})])
+    result = run_episode(_snapshot(1).episode, runtime_config(), ToolRegistry(), recorder, executor, policy)
+    assert result.status == EpisodeStatus.SUCCEEDED
+    assert result.tool_calls == 1 and result.turns == 2 and result.usage["total_tokens"] == 15
+    assert "hidden final" not in str(provider.requests)
+    assert "teacher evidence" in str(provider.requests)
+    assert "private second" in str(controller.requests)
+    assert "private result" not in str(controller.requests)
+    assert "private second" not in str(executor.requests) + str(recorder.events)
+    audit = recorder.events[0]["steps"][0]["turn_plan_audit"]["teacher"]
+    assert audit["source"] == "continued" and audit["usage"]["total_tokens"] == 15
+
+    resumed = continuation()
+    resumed.advance(_snapshot(1))
+    assert len(provider.requests) == 1
+    resumed.advance(_snapshot(2))
+    assert executions == ["private second", "private third"]
+    assert "private result" in str(provider.requests[1]) and "executor-only evidence" not in str(provider.requests)
+    assert len(resumed.rounds) == 3
+    assert len(teacher["teacher_rounds"]) == 2
+
+
+def test_teacher_terminal_without_tools_falls_back_without_disclosing_answer():
+    teacher = artifact(prefix=False)
+    teacher["teacher_rounds"] = []
+    cfg = _guided_config(teacher_runtime=runtime_config(), teacher_visibility="next_turn")
+    provider = FakeProvider([raw_response({"role": "assistant", "content": "secret final"})])
+    tools = ToolRegistry([Tool("echo", "echo", {"type": "object"}, lambda: "unused")])
+    continuation = TeacherContinuation(teacher, cfg.teacher_runtime, tools, provider=provider)
+    controller = FakeProvider([])
+    policy = TrajectoryFunnelPolicy(teacher, cfg, controller, FakeProvider([]), continuation=continuation)
+    plan = policy.prepare_turn(_snapshot(0))
+    assert plan.force_fallback and "secret final" not in plan.fallback_reason
+    assert not controller.requests

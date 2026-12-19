@@ -6,6 +6,7 @@ from typing import Any
 
 
 class EpisodeStatus(str, Enum):
+    PAUSED = "paused"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     BUDGET_EXHAUSTED = "budget_exhausted"

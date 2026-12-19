@@ -103,6 +103,7 @@ def run_episode(
     *,
     compaction_provider: ModelProvider | None = None,
     resume_state: dict[str, Any] | None = None,
+    pause_after_tool_round: bool = False,
 ) -> EpisodeResult:
     """执行单轨 ReAct 循环并直接落盘单条去重后的精简轨迹。"""
     provider = provider or provider_for_config(config)
@@ -229,6 +230,10 @@ def run_episode(
         return RuntimeSnapshot(
             episode=episode, messages=deepcopy(messages), turns=turns,
             tool_calls=tool_count, usage=dict(usage), tools=deepcopy(tools.schemas()),
+            remaining_seconds=(
+                None if config.time_budget_seconds is None else
+                max(0.0, config.time_budget_seconds - config.finalization_reserve_seconds - (time.monotonic() - started))
+            ),
         )
 
     def finish(status: EpisodeStatus, final: str | None, error: str | None = None) -> EpisodeResult:
@@ -259,7 +264,7 @@ def run_episode(
             "resumed": resumed_meta, "tools": recorded_tools, "segments": all_segments,
             "steps": finalized_steps, "other_events": other_events,
             "terminal": {
-                "event_type": "episode_finished" if status == EpisodeStatus.SUCCEEDED else "episode_failed",
+                "event_type": {EpisodeStatus.SUCCEEDED: "episode_finished", EpisodeStatus.PAUSED: "episode_paused"}.get(status, "episode_failed"),
                 "status": status.value, "error": error, "turns": turns, "tool_calls": tool_count,
                 "context_revision": revision, "usage": dict(usage), "final_response": final,
                 "metadata": deepcopy(metadata), "result_segment_idx": len(all_segments) - 1, "result_msg_end": len(messages),
@@ -395,7 +400,9 @@ def run_episode(
                 and remaining_time <= config.finalization_reserve_seconds
             )
             tool_limit_reached = config.max_tool_calls is not None and tool_count >= config.max_tool_calls
-            force_finalize = turns == config.max_turns - 1 or tool_limit_reached or time_finalize
+            if pause_after_tool_round and (tool_limit_reached or time_finalize):
+                return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "no budget for another tool round")
+            force_finalize = not pause_after_tool_round and (turns == config.max_turns - 1 or tool_limit_reached or time_finalize)
             input_end = len(messages)
             if force_finalize:
                 finalization_message = {"role": "user", "content": FINALIZATION_PROMPT}
@@ -562,6 +569,8 @@ def run_episode(
                     tool_error = f"{type(exc).__name__}: {exc}"
                     result_content = json.dumps({"error": tool_error}, ensure_ascii=False, separators=(",", ":"))
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": result_content})
+            if pause_after_tool_round:
+                return finish(EpisodeStatus.PAUSED, None)
 
         other_events.append({"event_type": "budget_exhausted", "budget": "turns", "limit": config.max_turns})
         return finish(EpisodeStatus.BUDGET_EXHAUSTED, None, "turn budget exhausted")

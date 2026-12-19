@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+from typing import Callable
 from urllib.parse import quote
 
 from unified_harness.runtime.policy import EpisodePolicy
+from unified_harness.runtime.tool_registry import ToolRegistry
 from unified_harness.schemas.episode import EpisodeInput
 
 from .config import ExperimentConfig
 from .policies import SavedContextResumePolicy, TeacherPrefixOnlyPolicy, TrajectoryFunnelPolicy
 from .saved_context import load_saved_context_artifact
 from .teacher_prefix import load_teacher_artifact
+from .teacher_continuation import TeacherContinuation
 
 
 def combined_run_hash(runtime_config_hash: str, experiment_config_hash: str | None = None) -> str:
@@ -24,8 +27,15 @@ def artifact_filename(episode_id: str) -> str:
 
 
 class ExperimentPolicyFactory:
-    def __init__(self, config: ExperimentConfig):
+    def __init__(
+        self, config: ExperimentConfig, *, tools_factory: Callable[[], ToolRegistry] | None = None,
+        checkpoint_root: Path | None = None,
+    ):
         self.config = config
+        self.tools_factory = tools_factory
+        self.checkpoint_root = checkpoint_root
+        if config.teacher_runtime and tools_factory is None:
+            raise ValueError("teacher_runtime_config requires tools_factory")
         root = Path(config.artifact_root)
         if not root.is_dir():
             raise FileNotFoundError(f"teacher artifact directory does not exist: {root}")
@@ -56,4 +66,13 @@ class ExperimentPolicyFactory:
         artifact = load_teacher_artifact(path)
         if self.config.method == "teacher_prefix_only":
             return TeacherPrefixOnlyPolicy(artifact, self.config)
-        return TrajectoryFunnelPolicy(artifact, self.config)
+        continuation = None
+        if self.config.teacher_runtime is not None:
+            assert self.tools_factory is not None
+            checkpoint = None
+            if self.checkpoint_root is not None:
+                checkpoint = self.checkpoint_root / self.config_hash / artifact_filename(episode.id)
+            continuation = TeacherContinuation(
+                artifact, self.config.teacher_runtime, self.tools_factory(), checkpoint=checkpoint,
+            )
+        return TrajectoryFunnelPolicy(artifact, self.config, continuation=continuation)
